@@ -1,0 +1,7 @@
+[[upstreams]]
+name = "app"
+backends = [{ url = "http://127.0.0.1:3000" }]
+
+[[routes]]
+name = "all"
+upstream = "app"

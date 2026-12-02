@@ -146,3 +146,21 @@ auth_token_env = "FERROGATE_TEST_MISSING_TOKEN_XYZ"
         .assert()
         .code(2);
 }
+
+#[test]
+fn all_example_configs_pass_check() {
+    let examples_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(&examples_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) == Some("toml") {
+            count += 1;
+            ferrogate()
+                .args(["check", "-c"])
+                .arg(&path)
+                .assert()
+                .success();
+        }
+    }
+    assert!(count >= 2, "expected at least minimal and full examples");
+}
