@@ -7,11 +7,12 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
-use ferrogate::cli::{Cli, Command};
+use ferrogate::cli::{Cli, Command, LogFormatArg};
 use ferrogate::config::{
     ValidationMode, load_file, render_load_error, render_redacted_toml, render_validation_report,
     validate,
 };
+use ferrogate::observability::logging::init_logging;
 
 const EXIT_OK: u8 = 0;
 const EXIT_RUNTIME_ERROR: u8 = 1;
@@ -27,7 +28,7 @@ fn main() -> ExitCode {
         }
         Command::Check { config } => cmd_check(&config),
         Command::PrintConfig { config } => cmd_print_config(&config),
-        Command::Run { config } => cmd_run(&config),
+        Command::Run { config } => cmd_run(&config, cli.log_format, cli.log_level.as_deref()),
     }
 }
 
@@ -92,10 +93,33 @@ fn cmd_print_config(path: &Path) -> ExitCode {
     }
 }
 
-fn cmd_run(path: &Path) -> ExitCode {
-    let _loaded = match load_and_validate(path, ValidationMode::Run) {
+fn cmd_run(
+    path: &Path,
+    log_format_override: Option<LogFormatArg>,
+    log_level_override: Option<&str>,
+) -> ExitCode {
+    let loaded = match load_and_validate(path, ValidationMode::Run) {
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
+
+    let format = log_format_override.map_or(loaded.config.logging.format, Into::into);
+    let level = log_level_override.unwrap_or(&loaded.config.logging.level);
+
+    if let Err(err) = init_logging(format, level) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "error: failed to initialize logging: {err}"
+        );
+        return ExitCode::from(EXIT_RUNTIME_ERROR);
+    }
+
+    tracing::info!(
+        config = %loaded.path.display(),
+        upstreams = loaded.config.upstreams.len(),
+        routes = loaded.config.routes.len(),
+        "configuration loaded"
+    );
+
     ExitCode::from(EXIT_OK)
 }
