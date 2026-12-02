@@ -269,3 +269,58 @@ pub fn is_forbidden_header(name: &str, forbid_content_length: bool) -> bool {
 pub fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_url_edge_cases() {
+        assert!(validate_backend_url("https://[::1]:8443").is_ok());
+        assert!(validate_backend_url("http://[::1]").is_ok());
+        assert!(validate_backend_url("ftp://127.0.0.1").is_err());
+        assert!(validate_backend_url("http://").is_err());
+        assert!(validate_backend_url("http://[::1").is_err());
+        assert!(validate_backend_url("http://[not-ip]:80").is_err());
+        assert!(validate_backend_url("http://[::1]abc").is_err());
+        assert!(validate_backend_url("http://::1:80").is_err());
+        assert!(validate_backend_url("http://127.0.0.1:").is_err());
+        assert!(validate_backend_url("http://127.0.0.1:0").is_err());
+        assert!(validate_backend_url("http://127.0.0.1:99999").is_err());
+    }
+
+    #[test]
+    fn expected_status_and_path_edge_cases() {
+        assert!(is_valid_expected_status("200,204,300-304"));
+        assert!(!is_valid_expected_status(""));
+        assert!(!is_valid_expected_status("abc"));
+        assert!(!is_valid_expected_status("300-200"));
+        assert!(!is_valid_expected_status("99-200"));
+
+        assert!(validate_path_prefix("/").is_ok());
+        assert!(validate_path_prefix("/api/v1").is_ok());
+        assert!(validate_path_prefix("api").is_err());
+        assert!(validate_path_prefix("/api//v1").is_err());
+        assert!(validate_path_prefix("/api/../v1").is_err());
+        assert!(validate_path_prefix("/api?x=1").is_err());
+        assert!(validate_path_prefix("/api v1").is_err());
+
+        assert!(is_segment_prefix("/", "/api"));
+        assert!(is_segment_prefix("/api", "/api"));
+        assert!(is_segment_prefix("/api", "/api/v1"));
+        assert!(!is_segment_prefix("/ap", "/api/v1"));
+    }
+
+    #[test]
+    fn host_and_header_edge_cases() {
+        assert!(validate_host_pattern("*.example.com").is_ok());
+        assert!(validate_host_pattern("").is_err());
+        assert!(validate_host_pattern("*.").is_err());
+        assert!(validate_host_pattern("a.*.com").is_err());
+        assert!(validate_host_pattern("-bad.com").is_err());
+        assert!(validate_host_pattern("bad-.com").is_err());
+
+        assert!(is_valid_header_value("hello\tworld"));
+        assert!(!is_valid_header_value("bad\nvalue"));
+    }
+}

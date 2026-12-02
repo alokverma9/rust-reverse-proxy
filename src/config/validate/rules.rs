@@ -890,3 +890,94 @@ fn check_duration(
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::path::Path;
+
+    use tempfile::NamedTempFile;
+
+    use crate::config::load::load_str;
+    use crate::config::validate::{ValidationMode, validate};
+
+    #[test]
+    fn covers_admin_token_file_and_route_edge_cases() {
+        let mut short_file = NamedTempFile::new().unwrap();
+        short_file.write_all(b"too-short").unwrap();
+
+        let mut ok_file = NamedTempFile::new().unwrap();
+        ok_file
+            .write_all(b"0123456789abcdef0123456789abcdef_long_enough")
+            .unwrap();
+
+        let raw_bad = format!(
+            r#"
+[admin]
+auth_token_env = "FERROGATE_TEST_SOME_ENV"
+auth_token_file = "{}"
+
+[defaults.timeouts]
+connect = "10s"
+total = "5s"
+
+[[upstreams]]
+name = "app"
+backends = [{{ url = "http://127.0.0.1:3000" }}]
+
+[[routes]]
+name = "api"
+upstream = "app"
+max_request_body_bytes = 0
+[routes.timeouts]
+connect = "8s"
+total = "4s"
+[routes.rate_limit]
+requests_per_second = 10
+burst = 0
+key = "header:X-Client-Id"
+[routes.auth]
+type = "api_key"
+keys = []
+[routes.transform.request_headers]
+add = {{ "X-Bad" = "line1\nline2" }}
+remove = ["Connection"]
+[routes.transform.response_headers]
+set = {{ "X-Ok" = "yes" }}
+remove = ["Transfer-Encoding"]
+"#,
+            short_file.path().display()
+        );
+
+        let loaded = load_str(Path::new("edge.toml"), &raw_bad).unwrap();
+        let report = validate(&loaded.config, ValidationMode::Run);
+        let rules: Vec<&str> = report.errors().map(|d| d.rule).collect();
+        assert!(rules.contains(&"V-12"));
+        assert!(rules.contains(&"V-13"));
+        assert!(rules.contains(&"V-21"));
+        assert!(rules.contains(&"V-22"));
+        assert!(rules.contains(&"V-23"));
+        assert!(rules.contains(&"V-24"));
+        assert!(rules.contains(&"V-29"));
+
+        let raw_ok = format!(
+            r#"
+[admin]
+listen = "0.0.0.0:9090"
+auth_token_file = "{}"
+
+[[upstreams]]
+name = "app"
+backends = [{{ url = "http://127.0.0.1:3000" }}]
+
+[[routes]]
+name = "api"
+upstream = "app"
+"#,
+            ok_file.path().display()
+        );
+        let loaded_ok = load_str(Path::new("ok.toml"), &raw_ok).unwrap();
+        let report_ok = validate(&loaded_ok.config, ValidationMode::Run);
+        assert!(!report_ok.has_errors());
+    }
+}
