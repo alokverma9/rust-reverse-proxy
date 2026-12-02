@@ -1,0 +1,31 @@
+name: Bug Report
+description: Report a bug in Ferrogate
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clear description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal config (redact secrets) and steps to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Ferrogate Version / Commit
+      placeholder: "e.g. 0.1.0 or git SHA"
+    validations:
+      required: true
