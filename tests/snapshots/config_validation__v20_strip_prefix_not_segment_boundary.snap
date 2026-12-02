@@ -1,0 +1,15 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-20]: strip_prefix `/ap` must be a segment-boundary prefix of path_prefix `/api/v1`
+ --> fixture.toml:9:1
+  |
+9 | strip_prefix = "/ap"
+  | ^^^^^^^^^^^^^^^^^^^^
+
+error[V-20]: invalid rewrite_prefix `v2`: path_prefix must start with `/`
+  --> fixture.toml:10:1
+   |
+10 | rewrite_prefix = "v2"
+   | ^^^^^^^^^^^^^^^^^^^^^

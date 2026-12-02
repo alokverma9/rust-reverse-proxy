@@ -1,0 +1,9 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-01]: unknown field `bogus_key`, expected one of `listen`, `max_connections`, `header_read_timeout`, `keep_alive_timeout`, `max_header_bytes`, `max_uri_bytes`, `trusted_proxies`, `preserve_host`, `add_via`, `drain_timeout`, `http2`
+ --> fixture.toml:2:1
+  |
+2 | bogus_key = 42
+  | ^^^^^^^^^

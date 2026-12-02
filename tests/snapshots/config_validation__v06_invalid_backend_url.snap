@@ -1,0 +1,9 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-06]: invalid backend URL `http://user:pass@127.0.0.1:3000/path?x=1`: backend URL must not contain userinfo (`@`)
+ --> fixture.toml:4:1
+  |
+4 | backends = [{ url = "http://user:pass@127.0.0.1:3000/path?x=1" }]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

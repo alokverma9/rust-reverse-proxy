@@ -1,0 +1,10 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-09]: listen address `127.0.0.1:8080` conflicts with `server.listen`
+ --> fixture.toml:6:1
+  |
+6 | listen = "127.0.0.1:8080"
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^
+ = hint: assign distinct IP:port addresses to server, tls, and admin

@@ -1,0 +1,10 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-03]: invalid route name `_bad`
+ --> fixture.toml:7:1
+  |
+7 | name = "_bad"
+  | ^^^^^^^^^^^^^
+ = hint: use 1..=63 chars matching `^[a-z0-9][a-z0-9_-]{0,62}$`

@@ -1,0 +1,9 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-19]: duplicate route matcher (host=Some("api.example.com"), path_prefix=`/v1`)
+  --> fixture.toml:12:1
+   |
+12 | [[routes]]
+   | ^^^^^^^^^^

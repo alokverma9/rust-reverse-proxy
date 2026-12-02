@@ -1,0 +1,15 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-28]: pool.idle_per_host (5000) must be between 0 and 1024
+ --> fixture.toml:6:1
+  |
+6 | idle_per_host = 5000
+  | ^^^^^^^^^^^^^^^^^^^^
+
+error[V-28]: duration `7200s` must be > 0 and <= 3600s
+ --> fixture.toml:7:1
+  |
+7 | idle_timeout = "2h"
+  | ^^^^^^^^^^^^^^^^^^^

@@ -1,0 +1,29 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-14]: invalid health_check.path `healthz`
+ --> fixture.toml:6:1
+  |
+6 | path = "healthz"
+  | ^^^^^^^^^^^^^^^^
+ = hint: start with `/` and avoid whitespace or control characters
+
+error[V-14]: health_check.rise (0) must be between 1 and 10
+ --> fixture.toml:7:1
+  |
+7 | rise = 0
+  | ^^^^^^^^
+
+error[V-14]: health_check.fall (20) must be between 1 and 10
+ --> fixture.toml:8:1
+  |
+8 | fall = 20
+  | ^^^^^^^^^
+
+error[V-14]: invalid health_check.expected_status `999`
+ --> fixture.toml:9:1
+  |
+9 | expected_status = "999"
+  | ^^^^^^^^^^^^^^^^^^^^^^^
+ = hint: use status codes or ranges within 100..=599 (e.g. `200-299`)

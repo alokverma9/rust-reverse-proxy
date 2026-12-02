@@ -1,0 +1,9 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-07]: duplicate backend URL `http://127.0.0.1:3000` in upstream `app`
+ --> fixture.toml:4:1
+  |
+4 | backends = [
+  | ^^^^^^^^^^^^

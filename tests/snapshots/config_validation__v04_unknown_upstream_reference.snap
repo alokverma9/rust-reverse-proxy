@@ -1,0 +1,9 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-04]: route `api` references unknown upstream `does_not_exist`
+ --> fixture.toml:4:1
+  |
+4 | upstream = "does_not_exist"
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^

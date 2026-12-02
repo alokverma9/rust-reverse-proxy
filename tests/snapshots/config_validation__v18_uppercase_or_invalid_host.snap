@@ -1,0 +1,9 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-18]: invalid host `API.Example.com`: host must be lowercase
+ --> fixture.toml:8:1
+  |
+8 | host = "API.Example.com"
+  | ^^^^^^^^^^^^^^^^^^^^^^^^

@@ -1,0 +1,16 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+warning[V-08]: backend weight (5) is set on upstream `app` whose algorithm is not `weighted_round_robin`
+ --> fixture.toml:5:1
+  |
+5 | backends = [
+  | ^^^^^^^^^^^^
+ = hint: set `algorithm = "weighted_round_robin"` or remove `weight`
+
+error[V-08]: backend weight (2000) must be between 1 and 1000
+ --> fixture.toml:5:1
+  |
+5 | backends = [
+  | ^^^^^^^^^^^^

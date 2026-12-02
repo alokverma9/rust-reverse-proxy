@@ -1,0 +1,9 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-23]: invalid or forbidden transform header name `Host`
+  --> fixture.toml:10:1
+   |
+10 | set = { "Host" = "evil.internal" }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

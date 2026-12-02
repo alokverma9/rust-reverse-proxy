@@ -1,0 +1,9 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-17]: invalid path_prefix `/api/`: path_prefix must not have a trailing `/` (except root `/`)
+ --> fixture.toml:8:1
+  |
+8 | path_prefix = "/api/"
+  | ^^^^^^^^^^^^^^^^^^^^^

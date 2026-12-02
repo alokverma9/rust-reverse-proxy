@@ -1,0 +1,10 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-11]: unknown variant `1.0`, expected `1.2` or `1.3`
+ --> fixture.toml:5:15
+  |
+5 | min_version = "1.0"
+  |               ^^^^^
+ = hint: supported values are "1.2" and "1.3"

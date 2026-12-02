@@ -1,0 +1,27 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-15]: circuit_breaker.failure_threshold must be >= 1
+ --> fixture.toml:6:1
+  |
+6 | failure_threshold = 0
+  | ^^^^^^^^^^^^^^^^^^^^^
+
+error[V-15]: circuit_breaker.success_threshold must be >= 1
+ --> fixture.toml:7:1
+  |
+7 | success_threshold = 0
+  | ^^^^^^^^^^^^^^^^^^^^^
+
+error[V-15]: circuit_breaker.half_open_max_probes must be >= 1
+ --> fixture.toml:8:1
+  |
+8 | half_open_max_probes = 0
+  | ^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[V-15]: circuit_breaker failure status `200` must be in 500..=599
+ --> fixture.toml:9:1
+  |
+9 | failure_statuses = [200]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^

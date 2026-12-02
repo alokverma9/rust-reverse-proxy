@@ -1,0 +1,16 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-16]: retry.max_attempts (5) must be between 1 and 3
+ --> fixture.toml:6:1
+  |
+6 | max_attempts = 5
+  | ^^^^^^^^^^^^^^^^
+
+error[V-16]: method `POST` is not safe for automatic retry
+ --> fixture.toml:7:1
+  |
+7 | methods = ["POST"]
+  | ^^^^^^^^^^^^^^^^^^
+ = hint: only `GET`, `HEAD`, and `OPTIONS` are permitted

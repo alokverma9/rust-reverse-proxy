@@ -1,0 +1,22 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-21]: requests_per_second (0) must be between 1 and 1000000
+  --> fixture.toml:10:1
+   |
+10 | requests_per_second = 0
+   | ^^^^^^^^^^^^^^^^^^^^^^^
+
+error[V-21]: invalid rate_limit.key `cookie:session`
+  --> fixture.toml:11:1
+   |
+11 | key = "cookie:session"
+   | ^^^^^^^^^^^^^^^^^^^^^^
+ = hint: use `client_ip` or `header:<Valid-Header-Name>`
+
+error[V-21]: max_tracked_keys (10) must be between 1000 and 10000000
+  --> fixture.toml:12:1
+   |
+12 | max_tracked_keys = 10
+   | ^^^^^^^^^^^^^^^^^^^^^

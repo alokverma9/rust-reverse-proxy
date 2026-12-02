@@ -1,0 +1,16 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-22]: invalid or forbidden auth header `Host`
+  --> fixture.toml:11:1
+   |
+11 | header = "Host"
+   | ^^^^^^^^^^^^^^^
+ = hint: use a valid HTTP header name other than Host or hop-by-hop headers
+
+error[V-22]: API key `k1` sha256 must be 64 hexadecimal characters
+  --> fixture.toml:12:1
+   |
+12 | keys = [{ name = "k1", sha256 = "not-hex" }]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -1,0 +1,9 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-05]: upstream `app` must define at least one backend
+ --> fixture.toml:4:1
+  |
+4 | backends = []
+  | ^^^^^^^^^^^^^

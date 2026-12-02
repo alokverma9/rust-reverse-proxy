@@ -1,0 +1,9 @@
+---
+source: tests/config_validation.rs
+expression: out
+---
+error[V-24]: max_request_body_bytes (0) must be between 1 and 1073741824
+ --> fixture.toml:3:1
+  |
+3 | max_request_body_bytes = 0
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^
