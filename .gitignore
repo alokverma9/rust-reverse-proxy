@@ -1,0 +1,19 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+
+# Coverage & profiling artifacts
+lcov.info
+*.profraw
+*.profdata
+
+# Secrets & certificates
+.env
+.env.*
+*.pem
+*.key
+*.p12
+
+# Logs & OS files
+*.log
+.DS_Store
