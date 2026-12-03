@@ -7,8 +7,19 @@ license = "MIT OR Apache-2.0"
 description = "A production-grade reverse proxy and API gateway in Rust"
 
 [dependencies]
+bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+http = "1.6.0"
+http-body = "1.1.0"
 humantime-serde = "1.1.1"
+hyper = { version = "1.13.0", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1.21", features = [
+  "http1",
+  "http2",
+  "server-auto",
+  "service",
+  "tokio",
+] }
 ipnet = { version = "2.12.3", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
 socket2 = "0.6.5"
@@ -29,6 +40,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "jso
 
 [dev-dependencies]
 assert_cmd = "2.2.2"
+http-body-util = "0.1.5"
 insta = "1.49.0"
 tempfile = "3.27.0"
 
