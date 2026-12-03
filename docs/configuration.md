@@ -114,3 +114,13 @@ Types used below:
 | `auth.keys[].sha256` | `string` | *(required)* | 64 hexadecimal characters | `"e3b0c442..."` |
 | `transform.request_headers.{set,add,remove}` | `map`/`list` | `{}`/`[]` | Valid HTTP header names/values; forbids `Host`, `Content-Length`, `Transfer-Encoding`, hop-by-hop | `set = { "X-Gateway" = "ferrogate" }` |
 | `transform.response_headers.{set,remove}` | `map`/`list` | `{}`/`[]` | Same header name/value rules | `remove = ["Server"]` |
+
+## Routing & load-balancing semantics
+
+- **Path normalization:** Before route matching and forwarding, Ferrogate decodes percent-encoded unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`), collapses consecutive slashes (`//`) and `.` segments, and rejects NUL bytes, control characters, malformed percent-encodings, and `..` traversal segments with `400 Bad Request`. The normalized path is forwarded upstream.
+- **Route precedence:** Routes are matched by host tier first (`exact` host → single-label `*.domain` wildcard → any host), then by longest `path_prefix` on a segment boundary (`/api` matches `/api` and `/api/v1`, never `/apix`). Unmatched requests return `404 Not Found` (`no_route`).
+- **Load balancing:**
+  - `round_robin`: lock-free wrapping atomic cursor over eligible backends.
+  - `least_connections`: picks the eligible backend with the fewest active in-flight requests (held until response body completion or cancellation), using a rotating tie-break to avoid herding.
+  - `weighted_round_robin`: lock-free smooth weighted round-robin based on `backends[].weight`.
+

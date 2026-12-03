@@ -4,6 +4,38 @@ A production-grade reverse proxy and API gateway written in Rust.
 
 **Status: under active development**
 
+## Current verified capabilities
+
+- Forwards HTTP/1.1 requests with streaming bodies
+
+## Quick start
+
+1. Start a local upstream backend on port `3000` (in one terminal):
+
+```bash
+python3 -m http.server 3000
+```
+
+2. Validate the minimal configuration:
+
+```bash
+cargo run -- check --config examples/ferrogate.minimal.toml
+```
+
+3. Start Ferrogate (listens on `0.0.0.0:8080` by default):
+
+```bash
+cargo run -- run --config examples/ferrogate.minimal.toml
+```
+
+4. Send a request through the proxy (in another terminal):
+
+```bash
+curl -i http://127.0.0.1:8080/
+```
+
+See [docs/configuration.md](docs/configuration.md) for the full configuration reference and [examples/ferrogate.full.toml](examples/ferrogate.full.toml) for a complete example.
+
 ## License
 
 Licensed under either of
