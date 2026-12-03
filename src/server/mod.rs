@@ -2,6 +2,8 @@
 
 pub mod http;
 pub mod listener;
+pub mod run;
 
 pub use http::{build_http_builder, serve_connection};
 pub use listener::{ServerError, bind_tcp_listener, run_accept_loop};
+pub use run::{RunningProxy, StartupError, start_proxy};

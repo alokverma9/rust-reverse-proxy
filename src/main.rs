@@ -121,5 +121,36 @@ fn cmd_run(
         "configuration loaded"
     );
 
-    ExitCode::from(EXIT_OK)
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "error: failed to create async runtime: {err}"
+            );
+            return ExitCode::from(EXIT_RUNTIME_ERROR);
+        }
+    };
+
+    runtime.block_on(async move {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let running = match ferrogate::server::start_proxy(&loaded.config, &cancel) {
+            Ok(running) => running,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to start proxy server");
+                return ExitCode::from(EXIT_RUNTIME_ERROR);
+            }
+        };
+
+        let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("shutdown signal received");
+        cancel.cancel();
+        let _ = running.accept_task.await;
+        running.tracker.close();
+        running.tracker.wait().await;
+        ExitCode::from(EXIT_OK)
+    })
 }
