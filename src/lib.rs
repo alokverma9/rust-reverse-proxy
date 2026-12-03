@@ -11,6 +11,7 @@ pub mod cli;
 pub mod config;
 pub mod error;
 pub mod observability;
+pub mod proxy;
 pub mod server;
 
 pub use config::Config;
