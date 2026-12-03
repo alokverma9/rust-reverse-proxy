@@ -17,6 +17,10 @@ pub enum ProxyError {
     #[error("method not allowed")]
     MethodNotAllowed,
 
+    /// Malformed request (e.g. invalid path or framing).
+    #[error("bad request: {0}")]
+    BadRequest(String),
+
     /// No configured route matched the request.
     #[error("no matching route")]
     NoRoute,
@@ -79,6 +83,7 @@ impl ProxyError {
     pub const fn status_code(&self) -> StatusCode {
         match self {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::NoRoute => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -97,6 +102,7 @@ impl ProxyError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::Unauthorized => "unauthorized",
+            Self::BadRequest(_) => "bad_request",
             Self::NoRoute => "no_route",
             Self::MethodNotAllowed => "method_not_allowed",
             Self::PayloadTooLarge => "payload_too_large",
@@ -118,6 +124,7 @@ impl ProxyError {
     pub const fn public_message(&self) -> &'static str {
         match self {
             Self::Unauthorized => "authentication required",
+            Self::BadRequest(_) => "bad request",
             Self::NoRoute => "no matching route",
             Self::MethodNotAllowed => "method not allowed",
             Self::PayloadTooLarge => "request body exceeds configured limit",

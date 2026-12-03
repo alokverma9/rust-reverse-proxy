@@ -1,70 +1,52 @@
-//! Core HTTP request handler and basic structured access logging.
+//! Core HTTP request handler, routing/pool dispatch, and structured access logging.
 
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use http::{Method, Request, Response};
+use http::{Method, Request, Response, Uri};
 use hyper::body::Incoming;
 use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::observability::request_id::RequestId;
 use crate::proxy::body::{BodyObserver, ObservedBody};
-use crate::proxy::client::{BackendTarget, ClientError, ProxyBody, UpstreamClient};
+use crate::proxy::client::{ClientError, ProxyBody};
 use crate::proxy::error::ProxyError;
+use crate::routing::{extract_request_host, normalize_path};
+use crate::upstream::{InflightGuard, RuntimeState, SharedState, new_shared_state};
 
-/// Shared state for handling inbound HTTP requests in Phase 2 (single upstream backend).
+/// Shared state for handling inbound HTTP requests.
 #[derive(Debug, Clone)]
 pub struct ProxyHandler {
-    client: UpstreamClient,
-    backend: BackendTarget,
-    upstream_name: Arc<str>,
-    preserve_host: bool,
-    add_via: bool,
-    access_log: bool,
+    state: SharedState,
 }
 
 impl ProxyHandler {
-    /// Construct a [`ProxyHandler`] from [`Config`], targeting the first backend
-    /// of the first configured upstream.
+    /// Construct a [`ProxyHandler`] from [`Config`].
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::InvalidBackendUrl`] if the backend URL is invalid
-    /// or no upstream/backend is configured.
+    /// Returns [`ClientError::InvalidBackendUrl`] if any backend URL is invalid.
     pub fn from_config(cfg: &Config) -> Result<Self, ClientError> {
-        let upstream = cfg
-            .upstreams
-            .first()
-            .ok_or(ClientError::InvalidBackendUrl {
-                url: String::new(),
-                reason: "no upstream configured",
-            })?;
-        let backend_cfg =
-            upstream
-                .backends
-                .first()
-                .ok_or_else(|| ClientError::InvalidBackendUrl {
-                    url: String::new(),
-                    reason: "upstream has no backends",
-                })?;
-
-        let backend = BackendTarget::parse(&backend_cfg.url)?;
-        let client = UpstreamClient::new(&upstream.pool);
-
-        Ok(Self {
-            client,
-            backend,
-            upstream_name: Arc::from(upstream.name.as_str()),
-            preserve_host: cfg.server.preserve_host,
-            add_via: cfg.server.add_via,
-            access_log: cfg.logging.access_log,
-        })
+        let state = new_shared_state(cfg)?;
+        Ok(Self { state })
     }
 
-    /// Forward an inbound request to the configured backend, mapping any
+    /// Construct a [`ProxyHandler`] from an existing [`SharedState`].
+    #[must_use]
+    pub const fn from_shared(state: SharedState) -> Self {
+        Self { state }
+    }
+
+    /// Return a reference to the shared runtime state handle.
+    #[must_use]
+    pub const fn state(&self) -> &SharedState {
+        &self.state
+    }
+
+    /// Route, select a backend, and forward an inbound request, mapping any
     /// pre-response error to a structured JSON [`ProxyError`] response and
     /// wrapping the response body in [`ObservedBody`].
     pub async fn handle(
@@ -74,54 +56,180 @@ impl ProxyHandler {
     ) -> Response<ObservedBody<ProxyBody, AccessLogObserver>> {
         let started_at = Instant::now();
         let request_id = RequestId::from_headers_or_generate(req.headers());
+        let state = self.state.load_full();
         let method = req.method().clone();
-        let path = req.uri().path().to_owned();
 
-        let resp = match self
-            .client
-            .forward(
-                req,
-                &self.backend,
-                peer_addr.ip(),
-                &request_id,
-                self.preserve_host,
-                self.add_via,
-            )
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                let proxy_err = ProxyError::from(err);
-                if matches!(proxy_err, ProxyError::BadGateway(_)) {
-                    warn!(
-                        request_id = %request_id,
-                        upstream = %self.upstream_name,
-                        backend = %self.backend.authority(),
-                        error = %proxy_err,
-                        "upstream request failed"
-                    );
-                }
-                proxy_err.into_response(&request_id)
-            }
-        };
+        let (resp, path, upstream, inflight) =
+            match dispatch_request(req, peer_addr, &request_id, &state).await {
+                Ok(ok) => ok,
+                Err(fail) => (
+                    fail.err.into_response(&request_id),
+                    fail.path,
+                    fail.upstream,
+                    None,
+                ),
+            };
 
         let status = resp.status().as_u16();
         let observer = AccessLogObserver {
-            enabled: self.access_log,
+            enabled: state.access_log,
             request_id,
             method,
             path,
             status,
-            upstream: Arc::clone(&self.upstream_name),
+            upstream,
             started_at,
+            _inflight: inflight,
         };
 
         resp.map(|body| ObservedBody::new(body, observer))
     }
 }
 
+struct DispatchFailure {
+    err: ProxyError,
+    upstream: Arc<str>,
+    path: String,
+}
+
+async fn dispatch_request(
+    mut req: Request<Incoming>,
+    peer_addr: SocketAddr,
+    request_id: &RequestId,
+    state: &RuntimeState,
+) -> Result<(Response<ProxyBody>, String, Arc<str>, Option<InflightGuard>), DispatchFailure> {
+    let (normalized_path, pool) = prepare_route(&mut req, request_id, state)?;
+    let upstream_name = Arc::clone(pool.name());
+
+    let Ok(selection) = pool.select(&[]) else {
+        warn!(
+            request_id = %request_id,
+            upstream = %upstream_name,
+            "no eligible backend in upstream pool"
+        );
+        return Err(DispatchFailure {
+            err: ProxyError::NoHealthyUpstream,
+            upstream: upstream_name,
+            path: normalized_path,
+        });
+    };
+
+    match pool
+        .client()
+        .forward(
+            req,
+            &selection.backend.target,
+            peer_addr.ip(),
+            request_id,
+            state.preserve_host,
+            state.add_via,
+        )
+        .await
+    {
+        Ok(resp) => Ok((
+            resp,
+            normalized_path,
+            upstream_name,
+            Some(selection.inflight),
+        )),
+        Err(err) => {
+            let proxy_err = ProxyError::from(err);
+            if matches!(proxy_err, ProxyError::BadGateway(_)) {
+                warn!(
+                    request_id = %request_id,
+                    upstream = %upstream_name,
+                    backend = %selection.backend.target.authority(),
+                    error = %proxy_err,
+                    "upstream request failed"
+                );
+            }
+            Err(DispatchFailure {
+                err: proxy_err,
+                upstream: upstream_name,
+                path: normalized_path,
+            })
+        }
+    }
+}
+
+fn prepare_route(
+    req: &mut Request<Incoming>,
+    request_id: &RequestId,
+    state: &RuntimeState,
+) -> Result<(String, Arc<crate::upstream::Pool>), DispatchFailure> {
+    let raw_path = req.uri().path().to_owned();
+    let none_upstream: Arc<str> = Arc::from("-");
+
+    if req.method() == Method::CONNECT {
+        return Err(DispatchFailure {
+            err: ProxyError::MethodNotAllowed,
+            upstream: none_upstream,
+            path: raw_path,
+        });
+    }
+
+    let normalized_path = normalize_path(req.uri().path()).map_err(|err| {
+        let proxy_err = ProxyError::BadRequest(err.to_string());
+        warn!(
+            request_id = %request_id,
+            path = %raw_path,
+            error = %proxy_err,
+            "rejected malformed request path"
+        );
+        DispatchFailure {
+            err: proxy_err,
+            upstream: Arc::clone(&none_upstream),
+            path: raw_path.clone(),
+        }
+    })?;
+
+    if let Err(err) = set_normalized_path(req.uri_mut(), &normalized_path) {
+        return Err(DispatchFailure {
+            err: ProxyError::BadRequest(err.to_string()),
+            upstream: none_upstream,
+            path: normalized_path,
+        });
+    }
+
+    let host = extract_request_host(req);
+    let Some(route) = state.match_route(host.as_deref(), &normalized_path) else {
+        return Err(DispatchFailure {
+            err: ProxyError::NoRoute,
+            upstream: none_upstream,
+            path: normalized_path,
+        });
+    };
+
+    let Some(pool) = state.pool(&route.upstream) else {
+        warn!(
+            request_id = %request_id,
+            route = %route.name,
+            upstream = %route.upstream,
+            "matched route references missing upstream pool"
+        );
+        return Err(DispatchFailure {
+            err: ProxyError::Internal,
+            upstream: Arc::clone(&route.upstream),
+            path: normalized_path,
+        });
+    };
+
+    Ok((normalized_path, Arc::clone(pool)))
+}
+
+fn set_normalized_path(uri: &mut Uri, normalized_path: &str) -> Result<(), http::Error> {
+    let path_and_query = match uri.query() {
+        Some(q) => format!("{normalized_path}?{q}"),
+        None => normalized_path.to_owned(),
+    };
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(path_and_query.parse()?);
+    *uri = Uri::from_parts(parts)?;
+    Ok(())
+}
+
 /// Emits a structured access log event when the response body completes,
-/// errors, or is cancelled.
+/// errors, or is cancelled, and releases any held [`InflightGuard`].
 #[derive(Debug)]
 pub struct AccessLogObserver {
     enabled: bool,
@@ -131,6 +239,7 @@ pub struct AccessLogObserver {
     status: u16,
     upstream: Arc<str>,
     started_at: Instant,
+    _inflight: Option<InflightGuard>,
 }
 
 impl BodyObserver for AccessLogObserver {

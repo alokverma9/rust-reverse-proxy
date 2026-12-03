@@ -20,7 +20,7 @@ use bytes::Bytes;
 use ferrogate::config::Config;
 use ferrogate::config::model::{
     BackendConfig, CircuitBreakerConfig, HealthCheckConfig, LbAlgorithm, PoolConfig, RetryConfig,
-    TimeoutOverrides, UpstreamConfig,
+    RouteConfig, TimeoutOverrides, TransformConfig, UpstreamConfig,
 };
 use ferrogate::server::{RunningProxy, bind_tcp_listener, start_proxy};
 use http::{Request, Response, StatusCode};
@@ -276,9 +276,26 @@ impl TestProxy {
             circuit_breaker: CircuitBreakerConfig::default(),
             retry: RetryConfig::default(),
         });
+        cfg.routes.push(RouteConfig {
+            name: "default".to_owned(),
+            host: None,
+            path_prefix: "/".to_owned(),
+            upstream: "test".to_owned(),
+            strip_prefix: None,
+            rewrite_prefix: None,
+            max_request_body_bytes: None,
+            timeouts: TimeoutOverrides::default(),
+            rate_limit: None,
+            auth: None,
+            transform: TransformConfig::default(),
+        });
 
+        Self::start_with_config(&cfg)
+    }
+
+    pub fn start_with_config(cfg: &Config) -> Self {
         let cancel = CancellationToken::new();
-        let running = start_proxy(&cfg, &cancel).unwrap();
+        let running = start_proxy(cfg, &cancel).unwrap();
         let addr = running.listen_addr;
         Self {
             addr,
