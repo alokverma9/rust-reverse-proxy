@@ -12,6 +12,7 @@ pub mod config;
 pub mod error;
 pub mod observability;
 pub mod proxy;
+pub mod routing;
 pub mod server;
 
 pub use config::Config;
