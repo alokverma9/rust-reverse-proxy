@@ -10,10 +10,12 @@
 pub mod cli;
 pub mod config;
 pub mod error;
+pub mod lb;
 pub mod observability;
 pub mod proxy;
 pub mod routing;
 pub mod server;
+pub mod upstream;
 
 pub use config::Config;
 pub use error::Error;

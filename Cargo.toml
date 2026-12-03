@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
 description = "A production-grade reverse proxy and API gateway in Rust"
 
 [dependencies]
+arc-swap = "1.9.5"
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 http = "1.6.0"
