@@ -304,6 +304,7 @@ dependencies = [
  "hyper-util",
  "insta",
  "ipnet",
+ "pin-project-lite",
  "proptest",
  "serde",
  "serde_json",
