@@ -306,6 +306,7 @@ dependencies = [
  "ipnet",
  "proptest",
  "serde",
+ "serde_json",
  "socket2",
  "tempfile",
  "thiserror",
