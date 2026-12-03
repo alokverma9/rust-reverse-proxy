@@ -322,6 +322,18 @@ pub async fn send_http1(addr: SocketAddr, req: Request<Full<Bytes>>) -> Response
     sender.send_request(req).await.unwrap()
 }
 
+pub async fn send_request(
+    addr: SocketAddr,
+    req: Request<Empty<Bytes>>,
+) -> (StatusCode, http::HeaderMap, Bytes) {
+    let req = req.map(|_| Full::new(Bytes::new()));
+    let resp = send_http1(addr, req).await;
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, body)
+}
+
 pub async fn send_raw(addr: SocketAddr, raw: &[u8]) -> String {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream.write_all(raw).await.unwrap();
