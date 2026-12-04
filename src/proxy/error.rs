@@ -78,7 +78,8 @@ impl From<ClientError> for ProxyError {
             ClientError::Upstream(ref inner) if inner_is_timeout(inner) => Self::UpstreamTimeout,
             ClientError::InvalidBackendUrl { .. }
             | ClientError::InvalidUpstreamUri(_)
-            | ClientError::Upstream(_) => Self::BadGateway(err.to_string()),
+            | ClientError::Upstream(_)
+            | ClientError::Tls(_) => Self::BadGateway(err.to_string()),
         }
     }
 }

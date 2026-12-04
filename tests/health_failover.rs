@@ -218,7 +218,7 @@ async fn failover_removes_unhealthy_backend_and_restores_after_rise() {
     };
     let (_cfg, upstream) = make_health_config(&[b1.url(), b2.url()], hc);
     let pool = Arc::new(Pool::from_config(&upstream, &TimeoutDefaults::default()).unwrap());
-    let mut checker = HealthChecker::new(Arc::clone(&pool));
+    let mut checker = HealthChecker::try_new(Arc::clone(&pool)).unwrap();
     let cancel = CancellationToken::new();
 
     // Initial two rounds: both become Healthy, and User-Agent is set.

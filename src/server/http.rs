@@ -3,6 +3,7 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Request, Response};
@@ -11,9 +12,11 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::config::model::ServerConfig;
 
@@ -42,15 +45,16 @@ pub fn build_http_builder(cfg: &ServerConfig) -> auto::Builder<TokioExecutor> {
     builder
 }
 
-/// Serve HTTP/1.1 or HTTP/2 requests on a single accepted TCP stream until the
+/// Serve HTTP/1.1 or HTTP/2 requests on a single accepted stream until the
 /// connection closes or `cancel` triggers graceful shutdown.
-pub async fn serve_connection<F, Fut, B>(
+pub async fn serve_connection<S, F, Fut, B>(
     builder: &auto::Builder<TokioExecutor>,
-    stream: TcpStream,
+    stream: S,
     peer_addr: SocketAddr,
     cancel: CancellationToken,
     handler: F,
 ) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: Fn(Request<Incoming>, SocketAddr) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Response<B>> + Send + 'static,
     B: Body<Data = Bytes> + Send + 'static,
@@ -78,6 +82,51 @@ pub async fn serve_connection<F, Fut, B>(
             }
         }
     }
+}
+
+/// Perform a TLS handshake within `handshake_timeout` and serve HTTP/1.1 or
+/// ALPN-negotiated HTTP/2 requests on the resulting stream.
+#[allow(clippy::too_many_arguments)] // reason: connection parameters mirror serve_connection plus TLS acceptor and timeout
+pub async fn serve_tls_connection<F, Fut, B>(
+    builder: &auto::Builder<TokioExecutor>,
+    acceptor: TlsAcceptor,
+    handshake_timeout: Duration,
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    cancel: CancellationToken,
+    handler: F,
+) where
+    F: Fn(Request<Incoming>, SocketAddr) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Response<B>> + Send + 'static,
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let tls_stream = match tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await {
+        Ok(Ok(tls_stream)) => tls_stream,
+        Ok(Err(err)) => {
+            debug!(peer = %peer_addr, error = %err, outcome = "handshake_error", "TLS handshake failed");
+            return;
+        }
+        Err(_) => {
+            warn!(peer = %peer_addr, outcome = "handshake_timeout", "TLS handshake timed out");
+            return;
+        }
+    };
+
+    let (_, session) = tls_stream.get_ref();
+    let version = session.protocol_version();
+    let alpn = session
+        .alpn_protocol()
+        .map(|proto| String::from_utf8_lossy(proto).into_owned());
+    debug!(
+        peer = %peer_addr,
+        outcome = "ok",
+        ?version,
+        ?alpn,
+        "TLS handshake completed"
+    );
+
+    serve_connection(builder, tls_stream, peer_addr, cancel, handler).await;
 }
 
 #[cfg(test)]

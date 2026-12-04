@@ -142,7 +142,18 @@ pub fn validate_tls(tls: &TlsConfig, report: &mut ValidationReport) {
             if let Ok(meta) = file.metadata() {
                 use std::os::unix::fs::PermissionsExt;
                 let mode = meta.permissions().mode();
-                if mode & 0o077 != 0 {
+                if mode & 0o002 != 0 {
+                    report.error(
+                        "V-10",
+                        "tls.key_file",
+                        format!(
+                            "TLS key_file `{}` is world-writable (mode {:04o})",
+                            tls.key_file.display(),
+                            mode & 0o777
+                        ),
+                        Some("restrict permissions with `chmod 600`".to_owned()),
+                    );
+                } else if mode & 0o077 != 0 {
                     report.warn(
                         "V-10",
                         "tls.key_file",
@@ -348,6 +359,7 @@ pub fn validate_upstreams<'a>(
         validate_upstream_backends(u, &base, report);
         validate_timeout_overrides(&u.timeouts, &format!("{base}.timeouts"), report);
         validate_upstream_pool(u, &base, report);
+        validate_upstream_tls(u, &base, report);
         validate_upstream_health(u, &base, report);
         validate_upstream_breaker(u, &base, report);
         validate_upstream_retry(u, &base, report);
@@ -405,6 +417,37 @@ fn validate_upstream_backends(u: &UpstreamConfig, base: &str, report: &mut Valid
                 );
             }
         }
+    }
+}
+
+fn validate_upstream_tls(u: &UpstreamConfig, base: &str, report: &mut ValidationReport) {
+    let Some(tls) = &u.tls else {
+        return;
+    };
+
+    if let Some(ca_file) = &tls.ca_file
+        && let Err(err) = File::open(ca_file)
+    {
+        report.error(
+            "V-10",
+            format!("{base}.tls.ca_file"),
+            format!(
+                "cannot open upstream TLS ca_file `{}`: {err}",
+                ca_file.display()
+            ),
+            None,
+        );
+    }
+
+    if let Some(server_name) = &tls.server_name
+        && rustls_pki_types::ServerName::try_from(server_name.as_str()).is_err()
+    {
+        report.error(
+            "V-10",
+            format!("{base}.tls.server_name"),
+            format!("invalid upstream TLS server_name `{server_name}`"),
+            Some("use a valid DNS hostname or IP address".to_owned()),
+        );
     }
 }
 

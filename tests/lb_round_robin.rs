@@ -112,7 +112,12 @@ async fn concurrent_pool_selections_never_leak_inflight_counts() {
         "stress",
         backends,
         Balancer::LeastConn(LeastConn::new()),
-        UpstreamClient::new(&PoolConfig::default(), std::time::Duration::from_secs(3)),
+        UpstreamClient::new(
+            &PoolConfig::default(),
+            None,
+            std::time::Duration::from_secs(3),
+        )
+        .unwrap(),
     ));
 
     let mut handles = Vec::new();

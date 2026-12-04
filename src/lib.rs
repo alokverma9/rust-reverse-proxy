@@ -18,6 +18,7 @@ pub mod proxy;
 pub mod resilience;
 pub mod routing;
 pub mod server;
+pub mod tls;
 pub mod upstream;
 
 pub use config::Config;

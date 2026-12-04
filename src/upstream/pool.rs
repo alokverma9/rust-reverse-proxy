@@ -7,6 +7,7 @@ use thiserror::Error;
 
 use crate::config::model::{
     CircuitBreakerConfig, HealthCheckConfig, TimeoutDefaults, TimeoutOverrides, UpstreamConfig,
+    UpstreamTlsConfig,
 };
 use crate::lb::Balancer;
 use crate::proxy::client::{ClientError, UpstreamClient};
@@ -50,6 +51,7 @@ pub struct Pool {
     retry: RetryPolicy,
     health_check: HealthCheckConfig,
     circuit_breaker: CircuitBreakerConfig,
+    tls: Option<UpstreamTlsConfig>,
     all_unhealthy_logged: AtomicBool,
 }
 
@@ -78,7 +80,7 @@ impl Pool {
 
         let balancer = Balancer::from_algorithm(cfg.algorithm, &weights);
         let connect_timeout = cfg.timeouts.connect.unwrap_or(defaults.connect);
-        let client = UpstreamClient::new(&cfg.pool, connect_timeout);
+        let client = UpstreamClient::new(&cfg.pool, cfg.tls.as_ref(), connect_timeout)?;
 
         Ok(Self {
             name: Arc::from(cfg.name.as_str()),
@@ -89,6 +91,7 @@ impl Pool {
             retry: RetryPolicy::from_config(&cfg.retry),
             health_check: cfg.health_check.clone(),
             circuit_breaker: cfg.circuit_breaker.clone(),
+            tls: cfg.tls.clone(),
             all_unhealthy_logged: AtomicBool::new(false),
         })
     }
@@ -110,6 +113,7 @@ impl Pool {
             retry: RetryPolicy::default(),
             health_check: HealthCheckConfig::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
+            tls: None,
             all_unhealthy_logged: AtomicBool::new(false),
         }
     }
@@ -240,5 +244,11 @@ impl Pool {
     /// Reset the all-unhealthy log deduplication flag when a backend recovers.
     pub fn clear_all_unhealthy_logged(&self) {
         self.all_unhealthy_logged.store(false, Ordering::Release);
+    }
+
+    /// Returns the pool's optional upstream TLS configuration.
+    #[must_use]
+    pub fn tls(&self) -> Option<&UpstreamTlsConfig> {
+        self.tls.as_ref()
     }
 }

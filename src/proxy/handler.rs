@@ -60,13 +60,24 @@ impl ProxyHandler {
         req: Request<Incoming>,
         peer_addr: SocketAddr,
     ) -> Response<ObservedBody<ProxyBody, AccessLogObserver>> {
+        self.handle_with_proto(req, peer_addr, "http").await
+    }
+
+    /// Route, select a backend, and forward an inbound request received over
+    /// `proto` (`"http"` or `"https"`).
+    pub async fn handle_with_proto(
+        &self,
+        req: Request<Incoming>,
+        peer_addr: SocketAddr,
+        proto: &'static str,
+    ) -> Response<ObservedBody<ProxyBody, AccessLogObserver>> {
         let started_at = Instant::now();
         let request_id = RequestId::from_headers_or_generate(req.headers());
         let state = self.state.load_full();
         let method = req.method().clone();
 
         let (resp, path, upstream, outcome, inflight, breaker) =
-            match dispatch_request(req, peer_addr, &request_id, &state).await {
+            match dispatch_request(req, peer_addr, proto, &request_id, &state).await {
                 Ok((resp, path, upstream, inflight, breaker)) => {
                     (resp, path, upstream, Outcome::Ok, inflight, breaker)
                 }
@@ -121,6 +132,7 @@ type ForwardSuccess = (
 async fn dispatch_request(
     mut req: Request<Incoming>,
     peer_addr: SocketAddr,
+    proto: &'static str,
     request_id: &RequestId,
     state: &RuntimeState,
 ) -> Result<ForwardSuccess, DispatchFailure> {
@@ -138,6 +150,7 @@ async fn dispatch_request(
     let ctx = ForwardAttemptContext {
         pool: &prepared.pool,
         peer_ip: peer_addr.ip(),
+        proto,
         request_id,
         state,
         timeouts: prepared.timeouts,
@@ -154,6 +167,7 @@ async fn dispatch_request(
 struct ForwardAttemptContext<'a> {
     pool: &'a crate::upstream::Pool,
     peer_ip: std::net::IpAddr,
+    proto: &'static str,
     request_id: &'a RequestId,
     state: &'a RuntimeState,
     timeouts: EffectiveTimeouts,
@@ -246,6 +260,7 @@ async fn forward_with_retries(
                 attempt_req,
                 &selection.backend.target,
                 ctx.peer_ip,
+                ctx.proto,
                 ctx.request_id,
                 ctx.state.preserve_host,
                 ctx.state.add_via,

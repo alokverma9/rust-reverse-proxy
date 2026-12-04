@@ -10,19 +10,21 @@ use http::uri::PathAndQuery;
 use http::{Method, Request, Response, Uri};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, LengthLimitError};
+use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use thiserror::Error;
 use tokio::time::Instant;
 
-use crate::config::model::PoolConfig;
+use crate::config::model::{PoolConfig, UpstreamTlsConfig};
 use crate::observability::request_id::RequestId;
 use crate::policy::CompiledTransforms;
 use crate::proxy::headers::{
     RequestHeaderPolicy, rewrite_request_headers, rewrite_response_headers,
 };
 use crate::resilience::{EffectiveTimeouts, IdleTimeoutBody};
+use crate::tls::{TlsError, build_upstream_connector};
 
 /// Type-erased error used for streaming request and response bodies.
 pub type BoxError = Box<dyn StdError + Send + Sync>;
@@ -66,6 +68,10 @@ pub enum ClientError {
     /// Upstream connection or protocol failure before response headers arrived.
     #[error("upstream request failed: {0}")]
     Upstream(hyper_util::client::legacy::Error),
+
+    /// Invalid upstream TLS configuration (CA bundle or server name).
+    #[error(transparent)]
+    Tls(#[from] TlsError),
 }
 
 impl ClientError {
@@ -142,19 +148,26 @@ fn is_timeout_error(err: &(dyn StdError + 'static)) -> bool {
     false
 }
 
-/// Pooled HTTP client for forwarding requests to upstream backends.
+/// Pooled HTTP/HTTPS client for forwarding requests to upstream backends.
 #[derive(Debug, Clone)]
 pub struct UpstreamClient {
-    inner: Client<HttpConnector, ProxyBody>,
+    inner: Client<HttpsConnector<HttpConnector>, ProxyBody>,
 }
 
 impl UpstreamClient {
-    /// Create a new pooled client honoring [`PoolConfig`] idle settings and `connect_timeout`.
-    #[must_use]
-    pub fn new(pool: &PoolConfig, connect_timeout: Duration) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(connect_timeout));
+    /// Create a new pooled client honoring [`PoolConfig`], optional
+    /// [`UpstreamTlsConfig`], and `connect_timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Tls`] if the upstream TLS `ca_file` or `server_name`
+    /// is invalid.
+    pub fn new(
+        pool: &PoolConfig,
+        tls: Option<&UpstreamTlsConfig>,
+        connect_timeout: Duration,
+    ) -> Result<Self, ClientError> {
+        let connector = build_upstream_connector(tls, connect_timeout)?;
 
         let inner = Client::builder(TokioExecutor::new())
             .timer(TokioTimer::new())
@@ -162,7 +175,7 @@ impl UpstreamClient {
             .pool_max_idle_per_host(pool.idle_per_host as usize)
             .build(connector);
 
-        Self { inner }
+        Ok(Self { inner })
     }
 
     /// Forward an inbound HTTP request to `backend`, rewriting headers and
@@ -181,6 +194,7 @@ impl UpstreamClient {
         mut req: Request<ProxyBody>,
         backend: &BackendTarget,
         peer_ip: IpAddr,
+        proto: &str,
         request_id: &RequestId,
         preserve_host: bool,
         add_via: bool,
@@ -194,13 +208,14 @@ impl UpstreamClient {
 
         let target_uri = build_upstream_uri(backend, req.uri())?;
         *req.uri_mut() = target_uri;
+        *req.version_mut() = http::Version::HTTP_11;
 
         rewrite_request_headers(
             req.headers_mut(),
             request_id,
             RequestHeaderPolicy {
                 peer_ip,
-                proto: "http",
+                proto,
                 backend_authority: &backend.authority,
                 preserve_host,
                 add_via,

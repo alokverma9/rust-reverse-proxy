@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use http::{Method, Request, Uri};
 use http_body_util::Empty;
+use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
@@ -13,17 +14,18 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::config::model::HealthCheckConfig;
 use crate::health::state::{HealthStateMachine, HealthStatus, StatusMatcher};
 use crate::proxy::client::BackendTarget;
+use crate::tls::{TlsError, build_upstream_connector};
 use crate::upstream::Pool;
 
 const MAX_CONCURRENT_PROBES: usize = 16;
 const HEALTH_USER_AGENT: &str = concat!("ferrogate-health/", env!("CARGO_PKG_VERSION"));
 
-type ProbeClient = Client<HttpConnector, Empty<Bytes>>;
+type ProbeClient = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;
 
 /// Active health checker for a single upstream [`Pool`].
 ///
@@ -41,14 +43,15 @@ pub struct HealthChecker {
 
 impl HealthChecker {
     /// Create a [`HealthChecker`] for `pool`.
-    #[must_use]
-    pub fn new(pool: Arc<Pool>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TlsError`] if building the upstream TLS probe connector fails.
+    pub fn try_new(pool: Arc<Pool>) -> Result<Self, TlsError> {
         let config = pool.health_check().clone();
         let matcher = StatusMatcher::parse(&config.expected_status);
 
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(config.timeout));
+        let connector = build_upstream_connector(pool.tls(), config.timeout)?;
 
         let client = Client::builder(TokioExecutor::new())
             .timer(TokioTimer::new())
@@ -66,7 +69,7 @@ impl HealthChecker {
             })
             ^ (Arc::as_ptr(&pool) as usize as u64);
 
-        Self {
+        Ok(Self {
             pool,
             config,
             matcher,
@@ -77,7 +80,7 @@ impl HealthChecker {
             } else {
                 seed
             },
-        }
+        })
     }
 
     /// Run the periodic probe loop until `cancel` is triggered.
@@ -188,7 +191,13 @@ pub fn spawn_health_checkers<'a>(
     cancel: &CancellationToken,
 ) {
     for pool in pools {
-        let checker = HealthChecker::new(Arc::clone(pool));
+        let checker = match HealthChecker::try_new(Arc::clone(pool)) {
+            Ok(checker) => checker,
+            Err(err) => {
+                error!(upstream = %pool.name(), error = %err, "failed to initialize health checker");
+                continue;
+            }
+        };
         let task_cancel = cancel.clone();
         tracker.spawn(async move {
             checker.run(task_cancel).await;

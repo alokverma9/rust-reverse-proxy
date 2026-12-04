@@ -145,12 +145,51 @@ fn cmd_run(
             }
         };
 
-        let _ = tokio::signal::ctrl_c().await;
+        wait_for_shutdown_and_reload(running.tls_config.as_ref()).await;
         tracing::info!("shutdown signal received");
         cancel.cancel();
         let _ = running.accept_task.await;
+        if let Some(tls_task) = running.tls_accept_task {
+            let _ = tls_task.await;
+        }
         running.tracker.close();
         running.tracker.wait().await;
         ExitCode::from(EXIT_OK)
     })
+}
+
+async fn wait_for_shutdown_and_reload(tls_config: Option<&ferrogate::tls::ReloadableTlsConfig>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sighup = signal(SignalKind::hangup()).ok();
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => break,
+                _ = async {
+                    match sighup.as_mut() {
+                        Some(sig) => sig.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(tls) = tls_config
+                        && tls.config().reload_on_sighup
+                    {
+                        match tls.reload() {
+                            Ok(()) => tracing::info!("TLS certificates reloaded on SIGHUP"),
+                            Err(err) => tracing::error!(
+                                error = %err,
+                                "failed to reload TLS certificates on SIGHUP; keeping previous certificates"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tls_config;
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
