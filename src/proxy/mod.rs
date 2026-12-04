@@ -5,3 +5,4 @@ pub mod client;
 pub mod error;
 pub mod handler;
 pub mod headers;
+pub mod outcome;

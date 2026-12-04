@@ -8,6 +8,7 @@ use thiserror::Error;
 
 use crate::observability::request_id::RequestId;
 use crate::proxy::client::{ClientError, ProxyBody};
+use crate::proxy::outcome::Outcome;
 
 /// Errors produced on the data-plane request path.
 #[derive(Debug, Error)]
@@ -135,6 +136,25 @@ impl ProxyError {
             Self::NoHealthyUpstream => "no_healthy_upstream",
             Self::CircuitOpen => "circuit_open",
             Self::UpstreamTimeout => "upstream_timeout",
+        }
+    }
+
+    /// Classify this error into a stable [`Outcome`] label for logs and metrics.
+    #[must_use]
+    pub const fn outcome(&self) -> Outcome {
+        match self {
+            Self::Unauthorized => Outcome::Unauthorized,
+            Self::BadRequest(_) => Outcome::BadRequest,
+            Self::NoRoute => Outcome::NoRoute,
+            Self::MethodNotAllowed => Outcome::MethodNotAllowed,
+            Self::PayloadTooLarge => Outcome::BodyTooLarge,
+            Self::UriTooLong => Outcome::UriTooLong,
+            Self::RateLimited => Outcome::RateLimited,
+            Self::RequestHeaderFieldsTooLarge => Outcome::HeadersTooLarge,
+            Self::Internal => Outcome::Internal,
+            Self::BadGateway(_) => Outcome::ConnectError,
+            Self::NoHealthyUpstream | Self::CircuitOpen => Outcome::NoBackend,
+            Self::UpstreamTimeout => Outcome::Timeout,
         }
     }
 

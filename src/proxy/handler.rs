@@ -17,6 +17,7 @@ use crate::observability::request_id::RequestId;
 use crate::proxy::body::{BodyObserver, ObservedBody};
 use crate::proxy::client::{BoxError, ClientError, ProxyBody};
 use crate::proxy::error::ProxyError;
+use crate::proxy::outcome::Outcome;
 use crate::resilience::{EffectiveTimeouts, headers_indicate_body};
 use crate::routing::{extract_request_host, normalize_path};
 use crate::upstream::{InflightGuard, RuntimeState, SharedState, new_shared_state};
@@ -63,17 +64,23 @@ impl ProxyHandler {
         let state = self.state.load_full();
         let method = req.method().clone();
 
-        let (resp, path, upstream, inflight) =
+        let (resp, path, upstream, outcome, inflight) =
             match dispatch_request(req, peer_addr, &request_id, &state).await {
-                Ok(ok) => ok,
-                Err(fail) => (
-                    fail.err
-                        .into_response(&request_id)
-                        .map(|b| b.map_err(BoxError::from).boxed()),
-                    fail.path,
-                    fail.upstream,
-                    None,
-                ),
+                Ok((resp, path, upstream, inflight)) => {
+                    (resp, path, upstream, Outcome::Ok, inflight)
+                }
+                Err(fail) => {
+                    let outcome = fail.err.outcome();
+                    (
+                        fail.err
+                            .into_response(&request_id)
+                            .map(|b| b.map_err(BoxError::from).boxed()),
+                        fail.path,
+                        fail.upstream,
+                        outcome,
+                        None,
+                    )
+                }
             };
 
         let status = resp.status().as_u16();
@@ -84,6 +91,7 @@ impl ProxyHandler {
             path,
             status,
             upstream,
+            outcome,
             started_at,
             _inflight: inflight,
         };
@@ -468,6 +476,7 @@ pub struct AccessLogObserver {
     path: String,
     status: u16,
     upstream: Arc<str>,
+    outcome: Outcome,
     started_at: Instant,
     _inflight: Option<InflightGuard>,
 }
@@ -484,6 +493,7 @@ impl BodyObserver for AccessLogObserver {
             path = %self.path,
             status = self.status,
             upstream = %self.upstream,
+            outcome = %self.outcome,
             bytes_sent,
             duration_ms,
             "request completed"
@@ -495,12 +505,19 @@ impl BodyObserver for AccessLogObserver {
             return;
         }
         let duration_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
+        let err_msg = error.to_string();
+        let outcome = if err_msg.contains("timeout") {
+            Outcome::Timeout
+        } else {
+            Outcome::ProtocolError
+        };
         warn!(
             request_id = %self.request_id,
             method = %self.method,
             path = %self.path,
             status = self.status,
             upstream = %self.upstream,
+            outcome = %outcome,
             bytes_sent,
             duration_ms,
             error = %error,
@@ -519,6 +536,7 @@ impl BodyObserver for AccessLogObserver {
             path = %self.path,
             status = self.status,
             upstream = %self.upstream,
+            outcome = %Outcome::ClientAbort,
             bytes_sent,
             duration_ms,
             cancelled = true,
