@@ -168,6 +168,19 @@ async fn handle_backend_request(req: Request<Incoming>, mode: BackendMode) -> Re
             gate,
             first_sent,
         } => {
+            if req.uri().path() == "/healthz"
+                && req
+                    .headers()
+                    .get(http::header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ua| ua.starts_with("ferrogate-health/"))
+            {
+                return Response::new(
+                    Empty::<Bytes>::new()
+                        .map_err(|never| match never {})
+                        .boxed(),
+                );
+            }
             let (tx, rx) = mpsc::channel(4);
             tokio::spawn(async move {
                 let _ = tx.send(Ok(Frame::data(first))).await;
