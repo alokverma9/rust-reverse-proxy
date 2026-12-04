@@ -7,6 +7,8 @@ A production-grade reverse proxy and API gateway written in Rust.
 ## Current verified capabilities
 
 - Forwards HTTP/1.1 requests with streaming bodies
+- Active health checks with automatic failover
+- Per-backend circuit breaker
 
 ## Quick start
 

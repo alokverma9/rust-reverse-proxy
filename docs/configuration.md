@@ -124,3 +124,11 @@ Types used below:
   - `least_connections`: picks the eligible backend with the fewest active in-flight requests (held until response body completion or cancellation), using a rotating tie-break to avoid herding.
   - `weighted_round_robin`: lock-free smooth weighted round-robin based on `backends[].weight`.
 
+## Gateway policy semantics
+
+Policies execute in strict order after route matching: **`auth` → `rate_limit` → `transform`**. A failure in an earlier stage short-circuits the request before later stages run (for example, unauthenticated requests return `401 Unauthorized` without consuming rate-limit quota).
+
+- **API-key authentication (`[routes.auth]`):** Reads the configured credential header (default `X-Api-Key`), computes its SHA-256 digest, and compares against every configured `sha256` entry in constant time (`subtle::ConstantTimeEq`). Missing or invalid credentials return `401 Unauthorized` and are logged without secret material.
+- **Rate limiting (`[routes.rate_limit]`):** Uses a per-route GCRA limiter (`governor`). With `key = "client_ip"`, Ferrogate resolves the client IP by walking `X-Forwarded-For` right-to-left only when the immediate TCP peer is in `server.trusted_proxies` (untrusted peers' `X-Forwarded-For` headers are ignored), and aggregates IPv6 addresses to `/64`. With `key = "header:<Name>"`, requests are partitioned by the header value. Tracked keys are bounded by `max_tracked_keys` with periodic `retain_recent()` sweeps and a shared-bucket fallback at the cap. Exceeded limits return `429 Too Many Requests` with `Retry-After`.
+- **Transformations (`[routes.transform]`, `strip_prefix`, `rewrite_prefix`):** Path rewriting (`strip_prefix` followed by `rewrite_prefix`) runs before forwarding. Request header `remove`/`set`/`add` mutations run *after* hop-by-hop and `Connection`-nominated header stripping and forwarding-header injection; response header `remove`/`set` mutations run after response hop-by-hop stripping. Touching `Host`, `Content-Length`, or hop-by-hop headers is rejected by config validation.
+
