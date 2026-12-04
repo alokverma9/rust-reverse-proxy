@@ -24,24 +24,28 @@ pub trait BodyObserver: Send {
 pin_project! {
     /// Streaming [`Body`] wrapper that guarantees exactly one lifecycle hook
     /// (`on_complete`, `on_error`, or `on_cancel`) is called.
-    pub struct ObservedBody<B, O: BodyObserver> {
+    pub struct ObservedBody<B: Body, O: BodyObserver> {
         #[pin]
         inner: B,
         observer: Option<O>,
         bytes_sent: u64,
     }
 
-    impl<B, O: BodyObserver> PinnedDrop for ObservedBody<B, O> {
+    impl<B: Body, O: BodyObserver> PinnedDrop for ObservedBody<B, O> {
         fn drop(this: Pin<&mut Self>) {
             let this = this.project();
             if let Some(observer) = this.observer.take() {
-                observer.on_cancel(*this.bytes_sent);
+                if this.inner.is_end_stream() {
+                    observer.on_complete(*this.bytes_sent);
+                } else {
+                    observer.on_cancel(*this.bytes_sent);
+                }
             }
         }
     }
 }
 
-impl<B, O: BodyObserver> ObservedBody<B, O> {
+impl<B: Body, O: BodyObserver> ObservedBody<B, O> {
     /// Wrap `inner` with `observer`.
     #[must_use]
     pub fn new(inner: B, observer: O) -> Self {
