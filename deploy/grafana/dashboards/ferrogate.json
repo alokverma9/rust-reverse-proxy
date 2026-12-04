@@ -1,0 +1,210 @@
+{
+  "uid": "ferrogate-overview",
+  "title": "Ferrogate Overview",
+  "tags": ["ferrogate", "proxy", "gateway"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "upstream",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "prometheus" },
+        "query": "label_values(ferrogate_upstream_requests_total, upstream)",
+        "includeAll": true,
+        "multi": true,
+        "current": { "text": "All", "value": "$__all" }
+      },
+      {
+        "name": "route",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "prometheus" },
+        "query": "label_values(ferrogate_http_requests_total, route)",
+        "includeAll": true,
+        "multi": true,
+        "current": { "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Requests per second",
+      "gridPos": { "x": 0, "y": 0, "w": 5, "h": 4 },
+      "fieldConfig": { "defaults": { "unit": "reqps" } },
+      "targets": [{ "expr": "sum(rate(ferrogate_http_requests_total{route=~\"$route\"}[1m]))", "refId": "A" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "5xx error ratio",
+      "gridPos": { "x": 5, "y": 0, "w": 5, "h": 4 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.01 },
+              { "color": "red", "value": 0.05 }
+            ]
+          }
+        }
+      },
+      "targets": [{ "expr": "sum(rate(ferrogate_http_requests_total{route=~\"$route\",status_class=\"5xx\"}[5m])) / clamp_min(sum(rate(ferrogate_http_requests_total{route=~\"$route\"}[5m])), 0.001)", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Request p99 latency",
+      "gridPos": { "x": 10, "y": 0, "w": 5, "h": 4 },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [{ "expr": "histogram_quantile(0.99, sum by (le) (rate(ferrogate_http_request_duration_seconds_bucket{route=~\"$route\"}[5m])))", "refId": "A" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Active connections",
+      "gridPos": { "x": 15, "y": 0, "w": 4, "h": 4 },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "expr": "sum(ferrogate_connections_active)", "refId": "A" }]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Healthy backends",
+      "gridPos": { "x": 19, "y": 0, "w": 5, "h": 4 },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "expr": "sum(ferrogate_backend_healthy{upstream=~\"$upstream\"})", "refId": "A" }]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Request latency percentiles",
+      "gridPos": { "x": 0, "y": 4, "w": 8, "h": 8 },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum by (le) (rate(ferrogate_http_request_duration_seconds_bucket{route=~\"$route\"}[5m])))", "legendFormat": "p50", "refId": "A" },
+        { "expr": "histogram_quantile(0.90, sum by (le) (rate(ferrogate_http_request_duration_seconds_bucket{route=~\"$route\"}[5m])))", "legendFormat": "p90", "refId": "B" },
+        { "expr": "histogram_quantile(0.99, sum by (le) (rate(ferrogate_http_request_duration_seconds_bucket{route=~\"$route\"}[5m])))", "legendFormat": "p99", "refId": "C" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Requests by status class",
+      "gridPos": { "x": 8, "y": 4, "w": 8, "h": 8 },
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "stacking": { "mode": "normal" } } } },
+      "targets": [{ "expr": "sum by (status_class) (rate(ferrogate_http_requests_total{route=~\"$route\"}[1m]))", "legendFormat": "{{status_class}}", "refId": "A" }]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Request outcomes",
+      "gridPos": { "x": 16, "y": 4, "w": 8, "h": 8 },
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "stacking": { "mode": "normal" } } } },
+      "targets": [{ "expr": "sum by (outcome) (rate(ferrogate_http_request_outcomes_total{route=~\"$route\"}[1m]))", "legendFormat": "{{outcome}}", "refId": "A" }]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "In-flight requests per backend",
+      "gridPos": { "x": 0, "y": 12, "w": 8, "h": 8 },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "expr": "ferrogate_backend_inflight{upstream=~\"$upstream\"}", "legendFormat": "{{upstream}}/{{backend}}", "refId": "A" }]
+    },
+    {
+      "id": 10,
+      "type": "state-timeline",
+      "title": "Backend health state",
+      "gridPos": { "x": 8, "y": 12, "w": 8, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "unhealthy", "color": "red" }, "1": { "text": "healthy", "color": "green" } } }
+          ]
+        }
+      },
+      "targets": [{ "expr": "ferrogate_backend_healthy{upstream=~\"$upstream\"}", "legendFormat": "{{upstream}}/{{backend}}", "refId": "A" }]
+    },
+    {
+      "id": 11,
+      "type": "state-timeline",
+      "title": "Circuit breaker state",
+      "gridPos": { "x": 16, "y": 12, "w": 8, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "closed", "color": "green" },
+                "1": { "text": "half_open", "color": "orange" },
+                "2": { "text": "open", "color": "red" }
+              }
+            }
+          ]
+        }
+      },
+      "targets": [{ "expr": "ferrogate_circuit_breaker_state{upstream=~\"$upstream\"}", "legendFormat": "{{upstream}}/{{backend}}", "refId": "A" }]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Rate-limited requests per second",
+      "gridPos": { "x": 0, "y": 20, "w": 8, "h": 8 },
+      "fieldConfig": { "defaults": { "unit": "reqps" } },
+      "targets": [{ "expr": "sum by (route) (rate(ferrogate_rate_limited_total{route=~\"$route\"}[1m]))", "legendFormat": "{{route}}", "refId": "A" }]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Rate limiter tracked keys",
+      "gridPos": { "x": 8, "y": 20, "w": 8, "h": 8 },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "expr": "ferrogate_rate_limiter_tracked_keys{route=~\"$route\"}", "legendFormat": "{{route}}", "refId": "A" }]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Upstream retries per second",
+      "gridPos": { "x": 16, "y": 20, "w": 8, "h": 8 },
+      "fieldConfig": { "defaults": { "unit": "reqps" } },
+      "targets": [{ "expr": "sum by (upstream) (rate(ferrogate_upstream_retries_total{upstream=~\"$upstream\"}[1m]))", "legendFormat": "{{upstream}}", "refId": "A" }]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "TLS handshakes by result and version",
+      "gridPos": { "x": 0, "y": 28, "w": 8, "h": 8 },
+      "fieldConfig": { "defaults": { "unit": "ops" } },
+      "targets": [{ "expr": "sum by (result, version) (rate(ferrogate_tls_handshakes_total[5m]))", "legendFormat": "{{result}} ({{version}})", "refId": "A" }]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Configuration reloads",
+      "gridPos": { "x": 8, "y": 28, "w": 8, "h": 8 },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "expr": "sum by (result) (increase(ferrogate_config_reloads_total[5m]))", "legendFormat": "{{result}}", "refId": "A" }]
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Forced closes and task panics",
+      "gridPos": { "x": 16, "y": 28, "w": 8, "h": 8 },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [
+        { "expr": "increase(ferrogate_shutdown_forced_closes_total[5m])", "legendFormat": "forced closes", "refId": "A" },
+        { "expr": "sum by (task) (increase(ferrogate_task_panics_total[5m]))", "legendFormat": "panic ({{task}})", "refId": "B" }
+      ]
+    }
+  ]
+}

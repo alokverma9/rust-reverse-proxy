@@ -1,0 +1,74 @@
+groups:
+  - name: ferrogate
+    rules:
+      - alert: FerrogateHigh5xxRatio
+        expr: |
+          (
+            sum(rate(ferrogate_http_requests_total{status_class="5xx"}[5m]))
+            /
+            clamp_min(sum(rate(ferrogate_http_requests_total[5m])), 0.001)
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Ferrogate 5xx error ratio above 5%"
+          description: "More than 5% of HTTP responses have been 5xx over the last 5 minutes."
+
+      - alert: FerrogateHighP99Latency
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (le, route) (rate(ferrogate_http_request_duration_seconds_bucket[5m]))
+          ) > 1.0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ferrogate p99 latency above 1s on route {{ $labels.route }}"
+          description: "Route {{ $labels.route }} p99 request latency has exceeded 1.0s for 10 minutes."
+
+      - alert: FerrogateUpstreamNoHealthyBackends
+        expr: sum by (upstream) (ferrogate_backend_healthy) == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Upstream {{ $labels.upstream }} has no healthy backends"
+          description: "All backends in upstream {{ $labels.upstream }} are reporting unhealthy."
+
+      - alert: FerrogateCircuitBreakerOpen
+        expr: ferrogate_circuit_breaker_state == 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Circuit breaker open for {{ $labels.upstream }}/{{ $labels.backend }}"
+          description: "Circuit breaker has remained open for more than 5 minutes."
+
+      - alert: FerrogateRateLimitSpike
+        expr: sum by (route) (rate(ferrogate_rate_limited_total[5m])) > 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High rate-limit rejection rate on route {{ $labels.route }}"
+          description: "Route {{ $labels.route }} is rejecting more than 10 requests/s with HTTP 429."
+
+      - alert: FerrogateConfigReloadRejected
+        expr: increase(ferrogate_config_reloads_total{result="rejected"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ferrogate configuration reload rejected"
+          description: "At least one configuration reload attempt was rejected; previous configuration remains active."
+
+      - alert: FerrogateTaskPanic
+        expr: increase(ferrogate_task_panics_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Ferrogate background task panicked ({{ $labels.task }})"
+          description: "An isolated background task panicked."
