@@ -263,3 +263,245 @@ impl Drop for BreakerPermit {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn test_breaker(
+        failure_threshold: u32,
+        open_duration: Duration,
+        success_threshold: u32,
+        half_open_max_probes: u32,
+    ) -> Arc<CircuitBreaker> {
+        Arc::new(CircuitBreaker::new(&CircuitBreakerConfig {
+            failure_threshold,
+            open_duration,
+            success_threshold,
+            half_open_max_probes,
+            failure_statuses: vec![502, 503, 504],
+        }))
+    }
+
+    #[test]
+    fn table_driven_transitions_and_thresholds() {
+        let start = Instant::now();
+        let open_dur = Duration::from_secs(30);
+        let cb = test_breaker(3, open_dur, 2, 1);
+
+        assert_eq!(cb.state(start), BreakerState::Closed);
+
+        // Two failures stay Closed; one success resets consecutive failures.
+        cb.try_acquire(start).unwrap().failure_at(start);
+        cb.try_acquire(start).unwrap().failure_at(start);
+        assert_eq!(cb.state(start), BreakerState::Closed);
+        cb.try_acquire(start).unwrap().success_at(start);
+        assert_eq!(cb.state(start), BreakerState::Closed);
+
+        // Three consecutive failures trip Closed -> Open.
+        for _ in 0..3 {
+            cb.try_acquire(start).unwrap().failure_at(start);
+        }
+        assert_eq!(cb.state(start), BreakerState::Open);
+        assert!(cb.try_acquire(start).is_none());
+
+        // Before open_duration elapses, still Open.
+        let before = start + Duration::from_secs(29);
+        assert_eq!(cb.state(before), BreakerState::Open);
+        assert!(cb.try_acquire(before).is_none());
+
+        // At open_duration, transitions Open -> HalfOpen and admits 1 probe.
+        let at_open = start + open_dur;
+        assert_eq!(cb.state(at_open), BreakerState::HalfOpen);
+        let probe1 = cb.try_acquire(at_open).expect("first half-open probe");
+        assert!(
+            cb.try_acquire(at_open).is_none(),
+            "half_open_max_probes=1 must block second concurrent probe"
+        );
+
+        // Failure in HalfOpen immediately re-opens and resets open_duration.
+        let fail_at = at_open + Duration::from_secs(1);
+        probe1.failure_at(fail_at);
+        assert_eq!(cb.state(fail_at), BreakerState::Open);
+        assert!(cb.try_acquire(fail_at + Duration::from_secs(29)).is_none());
+
+        // After new open_duration, 2 consecutive successes close the breaker.
+        let probe_time = fail_at + open_dur;
+        let p1 = cb.try_acquire(probe_time).unwrap();
+        p1.success_at(probe_time);
+        assert_eq!(cb.state(probe_time), BreakerState::HalfOpen);
+
+        let p2 = cb.try_acquire(probe_time).unwrap();
+        p2.success_at(probe_time);
+        assert_eq!(cb.state(probe_time), BreakerState::Closed);
+    }
+
+    #[test]
+    fn dropping_permit_without_outcome_counts_as_failure() {
+        let start = Instant::now();
+        let cb = test_breaker(2, Duration::from_secs(10), 1, 1);
+
+        let p1 = cb.try_acquire(start).unwrap();
+        drop(p1);
+        assert_eq!(cb.state(start), BreakerState::Closed);
+
+        let p2 = cb.try_acquire(start).unwrap();
+        drop(p2);
+        assert_eq!(cb.state(start), BreakerState::Open);
+    }
+
+    #[test]
+    fn stale_generation_permit_does_not_corrupt_new_state() {
+        let start = Instant::now();
+        let cb = test_breaker(2, Duration::from_secs(10), 1, 2);
+
+        // Acquire a permit while Closed (gen 0), then trip the breaker with 2 other failures.
+        let stale = cb.try_acquire(start).unwrap();
+        cb.try_acquire(start).unwrap().failure_at(start);
+        cb.try_acquire(start).unwrap().failure_at(start);
+        assert_eq!(cb.state(start), BreakerState::Open);
+
+        // Advance to HalfOpen and acquire 1 probe.
+        let later = start + Duration::from_secs(10);
+        let probe = cb.try_acquire(later).unwrap();
+
+        // Completing or dropping the stale gen-0 permit must not close or re-open HalfOpen.
+        stale.success_at(later);
+        assert_eq!(cb.state(later), BreakerState::HalfOpen);
+
+        probe.success_at(later);
+        assert_eq!(cb.state(later), BreakerState::Closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_time_open_to_half_open_and_half_open_cancel_no_leak() {
+        let cb = test_breaker(2, Duration::from_secs(15), 2, 1);
+        let t0 = Instant::now();
+
+        cb.try_acquire(t0).unwrap().failure();
+        cb.try_acquire(t0).unwrap().failure();
+        assert_eq!(cb.state(Instant::now()), BreakerState::Open);
+
+        tokio::time::advance(Duration::from_secs(14)).await;
+        assert!(cb.try_acquire(Instant::now()).is_none());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(cb.state(Instant::now()), BreakerState::HalfOpen);
+
+        // Dropping a HalfOpen probe without outcome re-opens and leaks zero probe slots.
+        let probe = cb.try_acquire(Instant::now()).unwrap();
+        drop(probe);
+        assert_eq!(cb.state(Instant::now()), BreakerState::Open);
+        assert_eq!(cb.inner.lock().unwrap().half_open_in_flight, 0);
+
+        tokio::time::advance(Duration::from_secs(15)).await;
+        cb.try_acquire(Instant::now()).unwrap().success();
+        cb.try_acquire(Instant::now()).unwrap().success();
+        assert_eq!(cb.state(Instant::now()), BreakerState::Closed);
+    }
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Acquire,
+        Success(usize),
+        Failure(usize),
+        AdvanceMs(u64),
+    }
+
+    fn op_strategy() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            4 => Just(Op::Acquire),
+            3 => any::<usize>().prop_map(Op::Success),
+            3 => any::<usize>().prop_map(Op::Failure),
+            2 => (0u64..=12_000).prop_map(Op::AdvanceMs),
+        ]
+    }
+
+    fn is_legal_transition(from: BreakerState, to: BreakerState) -> bool {
+        matches!(
+            (from, to),
+            (
+                BreakerState::Closed,
+                BreakerState::Closed | BreakerState::Open
+            ) | (
+                BreakerState::Open,
+                BreakerState::Open | BreakerState::HalfOpen
+            ) | (
+                BreakerState::HalfOpen,
+                BreakerState::HalfOpen | BreakerState::Closed | BreakerState::Open
+            )
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(10_000))]
+        #[test]
+        fn state_machine_invariants_hold_over_random_sequences(
+            failure_threshold in 1u32..=5,
+            success_threshold in 1u32..=5,
+            half_open_max_probes in 1u32..=4,
+            open_secs in 1u64..=10,
+            ops in prop::collection::vec(op_strategy(), 0..100),
+        ) {
+            let open_duration = Duration::from_secs(open_secs);
+            let cb = test_breaker(
+                failure_threshold,
+                open_duration,
+                success_threshold,
+                half_open_max_probes,
+            );
+            let mut now = Instant::now();
+            let mut held: Vec<BreakerPermit> = Vec::new();
+            let mut prev_state = cb.state(now);
+
+            for op in ops {
+                match op {
+                    Op::Acquire => {
+                        let st = cb.state(now);
+                        let permit = cb.try_acquire(now);
+                        if st == BreakerState::Open {
+                            prop_assert!(permit.is_none(), "Open must never admit");
+                        }
+                        if let Some(p) = permit {
+                            held.push(p);
+                        }
+                    }
+                    Op::Success(idx) => {
+                        if !held.is_empty() {
+                            let p = held.swap_remove(idx % held.len());
+                            p.success_at(now);
+                        }
+                    }
+                    Op::Failure(idx) => {
+                        if !held.is_empty() {
+                            let p = held.swap_remove(idx % held.len());
+                            p.failure_at(now);
+                        }
+                    }
+                    Op::AdvanceMs(ms) => {
+                        now += Duration::from_millis(ms);
+                    }
+                }
+
+                let next_state = cb.state(now);
+                prop_assert!(
+                    is_legal_transition(prev_state, next_state),
+                    "illegal transition {prev_state:?} -> {next_state:?}"
+                );
+                let in_flight = cb.inner.lock().unwrap().half_open_in_flight;
+                prop_assert!(
+                    in_flight <= half_open_max_probes,
+                    "half_open_in_flight ({in_flight}) exceeded limit ({half_open_max_probes})"
+                );
+                prev_state = next_state;
+            }
+
+            // Dropping all remaining permits must leave zero half-open probe slots leaked.
+            held.clear();
+            let in_flight = cb.inner.lock().unwrap().half_open_in_flight;
+            prop_assert_eq!(in_flight, 0);
+        }
+    }
+}
