@@ -8,7 +8,7 @@ use ipnet::IpNet;
 
 use crate::config::Config;
 use crate::config::model::TimeoutDefaults;
-use crate::policy::RouteRateLimiter;
+use crate::policy::{ApiKeyStore, CompiledTransforms, RouteRateLimiter};
 use crate::proxy::client::ClientError;
 use crate::routing::{CompiledRoute, Router};
 use crate::upstream::pool::Pool;
@@ -22,6 +22,8 @@ pub struct RuntimeState {
     router: Router,
     upstreams: HashMap<Arc<str>, Arc<Pool>>,
     rate_limiters: HashMap<Arc<str>, Arc<RouteRateLimiter>>,
+    auth_stores: HashMap<Arc<str>, Arc<ApiKeyStore>>,
+    transforms: HashMap<Arc<str>, Arc<CompiledTransforms>>,
     /// Forward the inbound `Host` header instead of rewriting to the backend authority.
     pub preserve_host: bool,
     /// Append a `Via` header on forwarded requests and responses.
@@ -56,19 +58,32 @@ impl RuntimeState {
         }
 
         let mut rate_limiters = HashMap::new();
+        let mut auth_stores = HashMap::new();
+        let mut transforms = HashMap::new();
         for r_cfg in &cfg.routes {
+            let route_key: Arc<str> = Arc::from(r_cfg.name.as_str());
             if let Some(rl_cfg) = &r_cfg.rate_limit {
                 rate_limiters.insert(
-                    Arc::from(r_cfg.name.as_str()),
+                    Arc::clone(&route_key),
                     Arc::new(RouteRateLimiter::from_config(rl_cfg)),
                 );
             }
+            if let Some(auth_cfg) = &r_cfg.auth {
+                auth_stores.insert(
+                    Arc::clone(&route_key),
+                    Arc::new(ApiKeyStore::from_config(auth_cfg)),
+                );
+            }
+            let compiled_tx = CompiledTransforms::from_route(r_cfg);
+            transforms.insert(route_key, Arc::new(compiled_tx));
         }
 
         Ok(Self {
             router,
             upstreams,
             rate_limiters,
+            auth_stores,
+            transforms,
             preserve_host: cfg.server.preserve_host,
             add_via: cfg.server.add_via,
             access_log: cfg.logging.access_log,
@@ -106,6 +121,18 @@ impl RuntimeState {
     /// Iterate over all active [`RouteRateLimiter`] instances.
     pub fn rate_limiters(&self) -> impl Iterator<Item = &Arc<RouteRateLimiter>> {
         self.rate_limiters.values()
+    }
+
+    /// Look up the [`ApiKeyStore`] for a route by name, if configured.
+    #[must_use]
+    pub fn auth_store(&self, route_name: &str) -> Option<&Arc<ApiKeyStore>> {
+        self.auth_stores.get(route_name)
+    }
+
+    /// Look up the [`CompiledTransforms`] for a route by name, if configured.
+    #[must_use]
+    pub fn transforms(&self, route_name: &str) -> Option<&Arc<CompiledTransforms>> {
+        self.transforms.get(route_name)
     }
 }
 

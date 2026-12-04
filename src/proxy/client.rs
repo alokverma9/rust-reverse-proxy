@@ -18,6 +18,7 @@ use tokio::time::Instant;
 
 use crate::config::model::PoolConfig;
 use crate::observability::request_id::RequestId;
+use crate::policy::CompiledTransforms;
 use crate::proxy::headers::{
     RequestHeaderPolicy, rewrite_request_headers, rewrite_response_headers,
 };
@@ -183,6 +184,7 @@ impl UpstreamClient {
         request_id: &RequestId,
         preserve_host: bool,
         add_via: bool,
+        transforms: Option<&CompiledTransforms>,
         timeouts: &EffectiveTimeouts,
         total_deadline: Option<Instant>,
     ) -> Result<Response<ProxyBody>, ClientError> {
@@ -204,6 +206,9 @@ impl UpstreamClient {
                 add_via,
             },
         );
+        if let Some(tx) = transforms {
+            tx.apply_request_headers(req.headers_mut());
+        }
 
         let header_budget = timeouts.response_header_budget(total_deadline);
         let resp = tokio::time::timeout(header_budget, self.inner.request(req))
@@ -212,6 +217,9 @@ impl UpstreamClient {
 
         let (mut parts, body) = resp.into_parts();
         rewrite_response_headers(&mut parts.headers, request_id, add_via);
+        if let Some(tx) = transforms {
+            tx.apply_response_headers(&mut parts.headers);
+        }
         let timed_body = IdleTimeoutBody::new(body, timeouts.idle, total_deadline)
             .map_err(BoxError::from)
             .boxed();

@@ -14,6 +14,7 @@ use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::observability::request_id::RequestId;
+use crate::policy::CompiledTransforms;
 use crate::proxy::body::{BodyObserver, ObservedBody};
 use crate::proxy::client::{BoxError, ClientError, ProxyBody};
 use crate::proxy::error::ProxyError;
@@ -123,29 +124,29 @@ async fn dispatch_request(
     request_id: &RequestId,
     state: &RuntimeState,
 ) -> Result<ForwardSuccess, DispatchFailure> {
-    let (normalized_path, timeouts, max_body_bytes, pool) =
-        prepare_route(&mut req, request_id, state)?;
-    let upstream_name = Arc::clone(pool.name());
+    let prepared = prepare_route(&mut req, peer_addr.ip(), request_id, state)?;
+    let upstream_name = Arc::clone(prepared.pool.name());
 
     let has_body = !req.body().is_end_stream() || headers_indicate_body(req.headers());
-    let can_retry = pool.retry().is_eligible(req.method(), has_body);
+    let can_retry = prepared.pool.retry().is_eligible(req.method(), has_body);
     let max_attempts = if can_retry {
-        usize::from(pool.retry().max_attempts.min(3))
+        usize::from(prepared.pool.retry().max_attempts.min(3))
     } else {
         1
     };
 
     let ctx = ForwardAttemptContext {
-        pool: &pool,
+        pool: &prepared.pool,
         peer_ip: peer_addr.ip(),
         request_id,
         state,
-        timeouts,
-        max_body_bytes,
+        timeouts: prepared.timeouts,
+        max_body_bytes: prepared.max_body_bytes,
         can_retry,
         max_attempts,
         upstream_name,
-        normalized_path,
+        normalized_path: prepared.normalized_path,
+        transforms: prepared.transforms,
     };
     forward_with_retries(req, ctx).await
 }
@@ -161,6 +162,7 @@ struct ForwardAttemptContext<'a> {
     max_attempts: usize,
     upstream_name: Arc<str>,
     normalized_path: String,
+    transforms: Option<Arc<CompiledTransforms>>,
 }
 
 fn build_attempt_request(
@@ -247,6 +249,7 @@ async fn forward_with_retries(
                 ctx.request_id,
                 ctx.state.preserve_host,
                 ctx.state.add_via,
+                ctx.transforms.as_deref(),
                 &ctx.timeouts,
                 total_deadline,
             )
@@ -414,11 +417,20 @@ fn check_request_limits(
     Ok(())
 }
 
+struct PreparedRoute {
+    normalized_path: String,
+    timeouts: EffectiveTimeouts,
+    max_body_bytes: u64,
+    pool: Arc<crate::upstream::Pool>,
+    transforms: Option<Arc<CompiledTransforms>>,
+}
+
 fn prepare_route(
     req: &mut Request<Incoming>,
+    peer_ip: std::net::IpAddr,
     request_id: &RequestId,
     state: &RuntimeState,
-) -> Result<(String, EffectiveTimeouts, u64, Arc<crate::upstream::Pool>), DispatchFailure> {
+) -> Result<PreparedRoute, DispatchFailure> {
     let raw_path = req.uri().path().to_owned();
     let none_upstream: Arc<str> = Arc::from("-");
 
@@ -494,7 +506,68 @@ fn prepare_route(
 
     let timeouts =
         EffectiveTimeouts::resolve(&state.default_timeouts, pool.timeouts(), &route.timeouts);
-    Ok((normalized_path, timeouts, max_body_bytes, Arc::clone(pool)))
+    let transforms =
+        apply_route_policies(req, peer_ip, request_id, state, route, &normalized_path)?;
+
+    Ok(PreparedRoute {
+        normalized_path,
+        timeouts,
+        max_body_bytes,
+        pool: Arc::clone(pool),
+        transforms,
+    })
+}
+
+fn apply_route_policies(
+    req: &mut Request<Incoming>,
+    peer_ip: std::net::IpAddr,
+    request_id: &RequestId,
+    state: &RuntimeState,
+    route: &crate::routing::CompiledRoute,
+    normalized_path: &str,
+) -> Result<Option<Arc<CompiledTransforms>>, DispatchFailure> {
+    // Policy chain ordering: auth -> rate_limit -> transform
+    if let Some(auth_store) = state.auth_store(&route.name)
+        && auth_store.authenticate(req.headers()).is_none()
+    {
+        warn!(
+            request_id = %request_id,
+            route = %route.name,
+            "request failed API-key authentication"
+        );
+        return Err(DispatchFailure {
+            err: ProxyError::Unauthorized,
+            upstream: Arc::clone(&route.upstream),
+            path: normalized_path.to_owned(),
+            retry_after_secs: None,
+        });
+    }
+
+    if let Some(limiter) = state.rate_limiter(&route.name)
+        && let Err(exceeded) = limiter.check(peer_ip, req.headers(), &state.trusted_proxies)
+    {
+        return Err(DispatchFailure {
+            err: ProxyError::RateLimited,
+            upstream: Arc::clone(&route.upstream),
+            path: normalized_path.to_owned(),
+            retry_after_secs: Some(exceeded.retry_after_secs),
+        });
+    }
+
+    let transforms = state.transforms(&route.name).map(Arc::clone);
+    if let Some(tx) = &transforms
+        && let Some(rewritten_path) = tx.rewrite_path(normalized_path)
+        && let Err(err) = set_normalized_path(req.uri_mut(), &rewritten_path)
+    {
+        return Err(DispatchFailure {
+            err: ProxyError::BadRequest(err.to_string()),
+            upstream: Arc::clone(&route.upstream),
+            path: normalized_path.to_owned(),
+            retry_after_secs: None,
+        });
+    }
+
+    Ok(transforms)
 }
 
 fn set_normalized_path(uri: &mut Uri, normalized_path: &str) -> Result<(), http::Error> {
