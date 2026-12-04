@@ -122,7 +122,7 @@ async fn concurrent_pool_selections_never_leak_inflight_counts() {
             for _ in 0..1000 {
                 let sel = pool.select(&[]).unwrap();
                 tokio::task::yield_now().await;
-                drop(sel);
+                sel.breaker.success();
             }
         }));
     }

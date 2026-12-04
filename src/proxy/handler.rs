@@ -18,9 +18,9 @@ use crate::proxy::body::{BodyObserver, ObservedBody};
 use crate::proxy::client::{BoxError, ClientError, ProxyBody};
 use crate::proxy::error::ProxyError;
 use crate::proxy::outcome::Outcome;
-use crate::resilience::{EffectiveTimeouts, headers_indicate_body};
+use crate::resilience::{BreakerPermit, EffectiveTimeouts, headers_indicate_body};
 use crate::routing::{extract_request_host, normalize_path};
-use crate::upstream::{InflightGuard, RuntimeState, SharedState, new_shared_state};
+use crate::upstream::{InflightGuard, RuntimeState, SelectError, SharedState, new_shared_state};
 
 /// Shared state for handling inbound HTTP requests.
 #[derive(Debug, Clone)]
@@ -64,10 +64,10 @@ impl ProxyHandler {
         let state = self.state.load_full();
         let method = req.method().clone();
 
-        let (resp, path, upstream, outcome, inflight) =
+        let (resp, path, upstream, outcome, inflight, breaker) =
             match dispatch_request(req, peer_addr, &request_id, &state).await {
-                Ok((resp, path, upstream, inflight)) => {
-                    (resp, path, upstream, Outcome::Ok, inflight)
+                Ok((resp, path, upstream, inflight, breaker)) => {
+                    (resp, path, upstream, Outcome::Ok, inflight, breaker)
                 }
                 Err(fail) => {
                     let outcome = fail.err.outcome();
@@ -80,7 +80,7 @@ impl ProxyHandler {
                     {
                         resp.headers_mut().insert(header::RETRY_AFTER, val);
                     }
-                    (resp, fail.path, fail.upstream, outcome, None)
+                    (resp, fail.path, fail.upstream, outcome, None, None)
                 }
             };
 
@@ -95,6 +95,7 @@ impl ProxyHandler {
             outcome,
             started_at,
             _inflight: inflight,
+            breaker,
         };
 
         resp.map(|body| ObservedBody::new(body, observer))
@@ -108,12 +109,20 @@ struct DispatchFailure {
     retry_after_secs: Option<u64>,
 }
 
+type ForwardSuccess = (
+    Response<ProxyBody>,
+    String,
+    Arc<str>,
+    Option<InflightGuard>,
+    Option<BreakerPermit>,
+);
+
 async fn dispatch_request(
     mut req: Request<Incoming>,
     peer_addr: SocketAddr,
     request_id: &RequestId,
     state: &RuntimeState,
-) -> Result<(Response<ProxyBody>, String, Arc<str>, Option<InflightGuard>), DispatchFailure> {
+) -> Result<ForwardSuccess, DispatchFailure> {
     let (normalized_path, timeouts, max_body_bytes, pool) =
         prepare_route(&mut req, request_id, state)?;
     let upstream_name = Arc::clone(pool.name());
@@ -197,7 +206,7 @@ fn can_retry_after_error(
 async fn forward_with_retries(
     req: Request<Incoming>,
     ctx: ForwardAttemptContext<'_>,
-) -> Result<(Response<ProxyBody>, String, Arc<str>, Option<InflightGuard>), DispatchFailure> {
+) -> Result<ForwardSuccess, DispatchFailure> {
     let (parts, body) = req.into_parts();
     let body_limit = usize::try_from(ctx.max_body_bytes).unwrap_or(usize::MAX);
     let mut first_body = Some(
@@ -211,8 +220,11 @@ async fn forward_with_retries(
     let mut last_err: Option<ClientError> = None;
 
     for attempt in 0..ctx.max_attempts {
-        let Ok(selection) = ctx.pool.select(&tried_indices) else {
-            return Err(no_more_backends_error(attempt, last_err, &ctx));
+        let selection = match ctx.pool.select(&tried_indices) {
+            Ok(selection) => selection,
+            Err(select_err) => {
+                return Err(no_more_backends_error(attempt, last_err, select_err, &ctx));
+            }
         };
         let Some(attempt_req) =
             build_attempt_request(attempt, ctx.max_attempts, &mut parts, &mut first_body)
@@ -241,16 +253,10 @@ async fn forward_with_retries(
             .await;
 
         match res {
-            Ok(resp) => {
-                return Ok((
-                    resp,
-                    ctx.normalized_path,
-                    ctx.upstream_name,
-                    Some(selection.inflight),
-                ));
-            }
+            Ok(resp) => return Ok(complete_attempt_ok(resp, selection, &ctx)),
             Err(err) => {
                 let backend_auth = selection.backend.target.authority().to_owned();
+                selection.breaker.failure();
                 drop(selection.inflight);
                 if can_retry_after_error(&ctx, &err, attempt, total_deadline, &backend_auth) {
                     tried_indices.push(selection.index);
@@ -268,12 +274,38 @@ async fn forward_with_retries(
         }
     }
 
-    Err(no_more_backends_error(ctx.max_attempts, last_err, &ctx))
+    Err(no_more_backends_error(
+        ctx.max_attempts,
+        last_err,
+        SelectError::NoEligibleBackend,
+        &ctx,
+    ))
+}
+
+fn complete_attempt_ok(
+    resp: Response<ProxyBody>,
+    selection: crate::upstream::Selection,
+    ctx: &ForwardAttemptContext<'_>,
+) -> ForwardSuccess {
+    let breaker = if ctx.pool.is_breaker_failure_status(resp.status().as_u16()) {
+        selection.breaker.failure();
+        None
+    } else {
+        Some(selection.breaker)
+    };
+    (
+        resp,
+        ctx.normalized_path.clone(),
+        Arc::clone(&ctx.upstream_name),
+        Some(selection.inflight),
+        breaker,
+    )
 }
 
 fn no_more_backends_error(
     attempt: usize,
     last_err: Option<ClientError>,
+    select_err: SelectError,
     ctx: &ForwardAttemptContext<'_>,
 ) -> DispatchFailure {
     if attempt > 0
@@ -284,6 +316,14 @@ fn no_more_backends_error(
             upstream: Arc::clone(&ctx.upstream_name),
             path: ctx.normalized_path.clone(),
             retry_after_secs: None,
+        };
+    }
+    if matches!(select_err, SelectError::AllBreakersOpen) {
+        return DispatchFailure {
+            err: ProxyError::CircuitOpen,
+            upstream: Arc::clone(&ctx.upstream_name),
+            path: ctx.normalized_path.clone(),
+            retry_after_secs: Some(ctx.pool.circuit_breaker().open_duration.as_secs().max(1)),
         };
     }
     if ctx.pool.mark_all_unhealthy_logged() {
@@ -481,10 +521,14 @@ pub struct AccessLogObserver {
     outcome: Outcome,
     started_at: Instant,
     _inflight: Option<InflightGuard>,
+    breaker: Option<BreakerPermit>,
 }
 
 impl BodyObserver for AccessLogObserver {
-    fn on_complete(self, bytes_sent: u64) {
+    fn on_complete(mut self, bytes_sent: u64) {
+        if let Some(breaker) = self.breaker.take() {
+            breaker.success();
+        }
         if !self.enabled {
             return;
         }
@@ -502,7 +546,10 @@ impl BodyObserver for AccessLogObserver {
         );
     }
 
-    fn on_error(self, error: &dyn fmt::Display, bytes_sent: u64) {
+    fn on_error(mut self, error: &dyn fmt::Display, bytes_sent: u64) {
+        if let Some(breaker) = self.breaker.take() {
+            breaker.failure();
+        }
         if !self.enabled {
             return;
         }
@@ -527,7 +574,10 @@ impl BodyObserver for AccessLogObserver {
         );
     }
 
-    fn on_cancel(self, bytes_sent: u64) {
+    fn on_cancel(mut self, bytes_sent: u64) {
+        if let Some(breaker) = self.breaker.take() {
+            breaker.failure();
+        }
         if !self.enabled {
             return;
         }

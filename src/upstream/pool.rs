@@ -5,10 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use thiserror::Error;
 
-use crate::config::model::{HealthCheckConfig, TimeoutDefaults, TimeoutOverrides, UpstreamConfig};
+use crate::config::model::{
+    CircuitBreakerConfig, HealthCheckConfig, TimeoutDefaults, TimeoutOverrides, UpstreamConfig,
+};
 use crate::lb::Balancer;
 use crate::proxy::client::{ClientError, UpstreamClient};
-use crate::resilience::RetryPolicy;
+use crate::resilience::{BreakerPermit, RetryPolicy};
 use crate::upstream::backend::{Backend, Weight};
 use crate::upstream::inflight::InflightGuard;
 
@@ -19,9 +21,12 @@ pub enum SelectError {
     /// No backend in the pool is currently eligible for selection.
     #[error("no eligible backend available in upstream pool")]
     NoEligibleBackend,
+    /// At least one healthy backend exists, but all circuit breakers are open or saturated.
+    #[error("all healthy upstream circuit breakers are open")]
+    AllBreakersOpen,
 }
 
-/// Selected backend together with its RAII in-flight guard.
+/// Selected backend together with its RAII in-flight guard and circuit-breaker permit.
 #[derive(Debug)]
 pub struct Selection {
     /// Selected backend instance.
@@ -30,6 +35,8 @@ pub struct Selection {
     pub index: usize,
     /// RAII guard keeping the backend's in-flight counter incremented until response completion.
     pub inflight: InflightGuard,
+    /// RAII circuit-breaker permit tracking the outcome of this backend attempt.
+    pub breaker: BreakerPermit,
 }
 
 /// Pool of backends sharing a load-balancing strategy and pooled HTTP client.
@@ -42,6 +49,7 @@ pub struct Pool {
     timeouts: TimeoutOverrides,
     retry: RetryPolicy,
     health_check: HealthCheckConfig,
+    circuit_breaker: CircuitBreakerConfig,
     all_unhealthy_logged: AtomicBool,
 }
 
@@ -59,7 +67,11 @@ impl Pool {
         let mut weights = Vec::with_capacity(cfg.backends.len());
 
         for b_cfg in &cfg.backends {
-            let backend = Arc::new(Backend::from_config(b_cfg, None)?);
+            let backend = Arc::new(Backend::from_config_with_breaker(
+                b_cfg,
+                &cfg.circuit_breaker,
+                None,
+            )?);
             weights.push(backend.weight);
             backends.push(backend);
         }
@@ -76,6 +88,7 @@ impl Pool {
             timeouts: cfg.timeouts.clone(),
             retry: RetryPolicy::from_config(&cfg.retry),
             health_check: cfg.health_check.clone(),
+            circuit_breaker: cfg.circuit_breaker.clone(),
             all_unhealthy_logged: AtomicBool::new(false),
         })
     }
@@ -96,6 +109,7 @@ impl Pool {
             timeouts: TimeoutOverrides::default(),
             retry: RetryPolicy::default(),
             health_check: HealthCheckConfig::default(),
+            circuit_breaker: CircuitBreakerConfig::default(),
             all_unhealthy_logged: AtomicBool::new(false),
         }
     }
@@ -124,6 +138,18 @@ impl Pool {
         &self.health_check
     }
 
+    /// Circuit-breaker configuration for this upstream pool.
+    #[must_use]
+    pub const fn circuit_breaker(&self) -> &CircuitBreakerConfig {
+        &self.circuit_breaker
+    }
+
+    /// Returns `true` if an upstream HTTP status code counts as a circuit-breaker failure.
+    #[must_use]
+    pub fn is_breaker_failure_status(&self, status: u16) -> bool {
+        self.circuit_breaker.failure_statuses.contains(&status)
+    }
+
     /// Configured backends in pool order.
     #[must_use]
     pub fn backends(&self) -> &[Arc<Backend>] {
@@ -142,14 +168,17 @@ impl Pool {
         self.backends.iter().map(|b| b.weight).collect()
     }
 
-    /// Select an eligible backend not in `exclude` and acquire an [`InflightGuard`].
+    /// Select an eligible backend not in `exclude` and acquire an [`InflightGuard`]
+    /// and [`BreakerPermit`].
     ///
     /// # Errors
     ///
-    /// Returns [`SelectError::NoEligibleBackend`] if no backend is eligible.
+    /// Returns [`SelectError::NoEligibleBackend`] if no healthy backend is available,
+    /// or [`SelectError::AllBreakersOpen`] if all healthy backends have open or
+    /// saturated circuit breakers.
     pub fn select(&self, exclude: &[usize]) -> Result<Selection, SelectError> {
         let start_healthy = self.health_check.start_healthy;
-        let eligible: Vec<usize> = (0..self.backends.len())
+        let healthy: Vec<usize> = (0..self.backends.len())
             .filter(|idx| {
                 !exclude.contains(idx)
                     && self
@@ -159,21 +188,47 @@ impl Pool {
             })
             .collect();
 
-        let Some(idx) = self.balancer.pick(&self.backends, &eligible) else {
+        if healthy.is_empty() {
             return Err(SelectError::NoEligibleBackend);
-        };
+        }
 
-        let Some(backend) = self.backends.get(idx) else {
-            return Err(SelectError::NoEligibleBackend);
-        };
+        let now = tokio::time::Instant::now();
+        let mut local_exclude: Vec<usize> = Vec::new();
+        loop {
+            let eligible: Vec<usize> = healthy
+                .iter()
+                .copied()
+                .filter(|idx| {
+                    !local_exclude.contains(idx)
+                        && self
+                            .backends
+                            .get(*idx)
+                            .is_some_and(|b| b.breaker().is_available(now))
+                })
+                .collect();
 
-        self.all_unhealthy_logged.store(false, Ordering::Release);
-        let inflight = backend.acquire_inflight();
-        Ok(Selection {
-            backend: Arc::clone(backend),
-            index: idx,
-            inflight,
-        })
+            let Some(idx) = self.balancer.pick(&self.backends, &eligible) else {
+                return Err(SelectError::AllBreakersOpen);
+            };
+
+            let Some(backend) = self.backends.get(idx) else {
+                return Err(SelectError::NoEligibleBackend);
+            };
+
+            let Some(breaker) = backend.breaker().try_acquire(now) else {
+                local_exclude.push(idx);
+                continue;
+            };
+
+            self.all_unhealthy_logged.store(false, Ordering::Release);
+            let inflight = backend.acquire_inflight();
+            return Ok(Selection {
+                backend: Arc::clone(backend),
+                index: idx,
+                inflight,
+                breaker,
+            });
+        }
     }
 
     /// Mark that the all-unhealthy transition has been logged; returns `true`

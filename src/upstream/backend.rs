@@ -3,9 +3,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-use crate::config::model::BackendConfig;
+use crate::config::model::{BackendConfig, CircuitBreakerConfig};
 use crate::health::HealthStatus;
 use crate::proxy::client::{BackendTarget, ClientError};
+use crate::resilience::CircuitBreaker;
 use crate::upstream::inflight::InflightGuard;
 
 /// Configured load-balancing weight (`1..=1000`).
@@ -37,6 +38,7 @@ impl Default for Weight {
 pub struct BackendShared {
     pub(crate) inflight: AtomicUsize,
     pub(crate) health: AtomicU8,
+    pub(crate) breaker: Arc<CircuitBreaker>,
 }
 
 impl Default for BackendShared {
@@ -46,12 +48,20 @@ impl Default for BackendShared {
 }
 
 impl BackendShared {
-    /// Create a fresh [`BackendShared`] with zero in-flight requests and `Unknown` health.
+    /// Create a fresh [`BackendShared`] with zero in-flight requests, `Unknown` health,
+    /// and a default [`CircuitBreaker`].
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
+        Self::with_breaker_config(&CircuitBreakerConfig::default())
+    }
+
+    /// Create a fresh [`BackendShared`] with a [`CircuitBreaker`] configured from `breaker_cfg`.
+    #[must_use]
+    pub fn with_breaker_config(breaker_cfg: &CircuitBreakerConfig) -> Self {
         Self {
             inflight: AtomicUsize::new(0),
             health: AtomicU8::new(HealthStatus::Unknown as u8),
+            breaker: Arc::new(CircuitBreaker::new(breaker_cfg)),
         }
     }
 
@@ -87,7 +97,7 @@ pub struct Backend {
 }
 
 impl Backend {
-    /// Build a [`Backend`] from [`BackendConfig`], reusing `shared` if provided.
+    /// Build a [`Backend`] from [`BackendConfig`] with default circuit-breaker settings.
     ///
     /// # Errors
     ///
@@ -96,12 +106,27 @@ impl Backend {
         cfg: &BackendConfig,
         shared: Option<Arc<BackendShared>>,
     ) -> Result<Self, ClientError> {
+        Self::from_config_with_breaker(cfg, &CircuitBreakerConfig::default(), shared)
+    }
+
+    /// Build a [`Backend`] from [`BackendConfig`] and [`CircuitBreakerConfig`],
+    /// reusing `shared` if provided.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidBackendUrl`] if `cfg.url` cannot be parsed.
+    pub fn from_config_with_breaker(
+        cfg: &BackendConfig,
+        breaker_cfg: &CircuitBreakerConfig,
+        shared: Option<Arc<BackendShared>>,
+    ) -> Result<Self, ClientError> {
         let target = BackendTarget::parse(&cfg.url)?;
         Ok(Self {
             url: Arc::from(cfg.url.as_str()),
             target,
             weight: Weight::new(cfg.effective_weight()),
-            shared: shared.unwrap_or_else(|| Arc::new(BackendShared::new())),
+            shared: shared
+                .unwrap_or_else(|| Arc::new(BackendShared::with_breaker_config(breaker_cfg))),
         })
     }
 
@@ -127,5 +152,11 @@ impl Backend {
     #[must_use]
     pub fn is_healthy(&self, start_healthy: bool) -> bool {
         self.shared.health_status().is_eligible(start_healthy)
+    }
+
+    /// Per-backend [`CircuitBreaker`] handle.
+    #[must_use]
+    pub fn breaker(&self) -> &Arc<CircuitBreaker> {
+        &self.shared.breaker
     }
 }

@@ -255,6 +255,7 @@ async fn failover_removes_unhealthy_backend_and_restores_after_rise() {
     for _ in 0..10 {
         let sel = pool.select(&[]).unwrap();
         assert_eq!(sel.index, 0, "unhealthy backend b2 must not be selected");
+        sel.breaker.success();
     }
 
     // Revive b2: 1 success (< rise=2) keeps it Unhealthy; 2nd restores it.
@@ -268,6 +269,7 @@ async fn failover_removes_unhealthy_backend_and_restores_after_rise() {
     for _ in 0..4 {
         let sel = pool.select(&[]).unwrap();
         seen[sel.index] = true;
+        sel.breaker.success();
     }
     assert_eq!(seen, [true, true]);
 
