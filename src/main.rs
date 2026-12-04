@@ -137,7 +137,11 @@ fn cmd_run(
 
     runtime.block_on(async move {
         let cancel = tokio_util::sync::CancellationToken::new();
-        let running = match ferrogate::server::start_proxy(&loaded.config, &cancel) {
+        let running = match ferrogate::server::run::start_proxy_with_path(
+            &loaded.config,
+            Some(loaded.path.clone()),
+            &cancel,
+        ) {
             Ok(running) => running,
             Err(err) => {
                 tracing::error!(error = %err, "failed to start proxy server");
@@ -146,7 +150,11 @@ fn cmd_run(
         };
 
         wait_for_shutdown_and_reload(running.tls_config.as_ref()).await;
-        tracing::info!("shutdown signal received");
+        tracing::info!(event = "shutdown_initiated", "shutdown signal received");
+        running
+            .admin_state
+            .draining
+            .store(true, std::sync::atomic::Ordering::Release);
         cancel.cancel();
         let _ = running.accept_task.await;
         if let Some(tls_task) = running.tls_accept_task {

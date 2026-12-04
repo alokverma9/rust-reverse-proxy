@@ -7,6 +7,7 @@
     allow(clippy::unwrap_used, clippy::expect_used)
 )]
 
+pub mod admin;
 pub mod cli;
 pub mod config;
 pub mod error;

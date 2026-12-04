@@ -266,6 +266,7 @@ impl Body for ChannelBody {
 
 pub struct TestProxy {
     pub addr: SocketAddr,
+    pub admin_addr: SocketAddr,
     cancel: CancellationToken,
     running: RunningProxy,
 }
@@ -274,6 +275,7 @@ impl TestProxy {
     pub fn start_with_backend(backend_url: &str, preserve_host: bool, add_via: bool) -> Self {
         let mut cfg = Config::default();
         cfg.server.listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.admin.listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         cfg.server.preserve_host = preserve_host;
         cfg.server.add_via = add_via;
         cfg.logging.access_log = false;
@@ -309,11 +311,17 @@ impl TestProxy {
     }
 
     pub fn start_with_config(cfg: &Config) -> Self {
+        let mut cfg = cfg.clone();
+        if cfg.admin.listen.port() == 9090 {
+            cfg.admin.listen.set_port(0);
+        }
         let cancel = CancellationToken::new();
-        let running = start_proxy(cfg, &cancel).unwrap();
+        let running = start_proxy(&cfg, &cancel).unwrap();
         let addr = running.listen_addr;
+        let admin_addr = running.admin_addr;
         Self {
             addr,
+            admin_addr,
             cancel,
             running,
         }
@@ -333,6 +341,7 @@ impl TestProxy {
 pub fn base_proxy_config(backend_url: &str) -> Config {
     let mut cfg = Config::default();
     cfg.server.listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.admin.listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     cfg.logging.access_log = false;
     cfg.upstreams.push(UpstreamConfig {
         name: "test".to_owned(),
