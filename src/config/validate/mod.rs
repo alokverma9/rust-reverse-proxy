@@ -1,6 +1,6 @@
 //! Semantic configuration validation collecting all errors and warnings.
 
-mod helpers;
+pub(crate) mod helpers;
 mod rules;
 
 use crate::config::model::Config;
