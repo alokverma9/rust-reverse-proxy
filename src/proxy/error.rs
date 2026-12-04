@@ -207,6 +207,13 @@ impl ProxyError {
         );
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if matches!(
+            self,
+            Self::NoHealthyUpstream | Self::CircuitOpen | Self::RateLimited
+        ) {
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        }
         request_id.apply_to_headers(resp.headers_mut());
         resp
     }

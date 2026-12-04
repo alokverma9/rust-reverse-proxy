@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::config::Config;
+use crate::health::spawn_health_checkers;
 use crate::proxy::client::ClientError;
 use crate::proxy::handler::ProxyHandler;
 use crate::server::http::{build_http_builder, serve_connection};
@@ -54,6 +55,11 @@ pub fn start_proxy(cfg: &Config, cancel: &CancellationToken) -> Result<RunningPr
     let handler = Arc::new(ProxyHandler::from_config(cfg)?);
     let builder = Arc::new(build_http_builder(&cfg.server));
     let tracker = TaskTracker::new();
+
+    {
+        let state = handler.state().load();
+        spawn_health_checkers(state.pools(), &tracker, cancel);
+    }
 
     let loop_tracker = tracker.clone();
     let loop_cancel = cancel.clone();

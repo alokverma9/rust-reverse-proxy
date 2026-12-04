@@ -1,10 +1,11 @@
 //! Upstream backend pool and load-balanced selection.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use thiserror::Error;
 
-use crate::config::model::{TimeoutDefaults, TimeoutOverrides, UpstreamConfig};
+use crate::config::model::{HealthCheckConfig, TimeoutDefaults, TimeoutOverrides, UpstreamConfig};
 use crate::lb::Balancer;
 use crate::proxy::client::{ClientError, UpstreamClient};
 use crate::resilience::RetryPolicy;
@@ -40,6 +41,8 @@ pub struct Pool {
     client: UpstreamClient,
     timeouts: TimeoutOverrides,
     retry: RetryPolicy,
+    health_check: HealthCheckConfig,
+    all_unhealthy_logged: AtomicBool,
 }
 
 impl Pool {
@@ -72,6 +75,8 @@ impl Pool {
             client,
             timeouts: cfg.timeouts.clone(),
             retry: RetryPolicy::from_config(&cfg.retry),
+            health_check: cfg.health_check.clone(),
+            all_unhealthy_logged: AtomicBool::new(false),
         })
     }
 
@@ -90,6 +95,8 @@ impl Pool {
             client,
             timeouts: TimeoutOverrides::default(),
             retry: RetryPolicy::default(),
+            health_check: HealthCheckConfig::default(),
+            all_unhealthy_logged: AtomicBool::new(false),
         }
     }
 
@@ -109,6 +116,12 @@ impl Pool {
     #[must_use]
     pub const fn retry(&self) -> &RetryPolicy {
         &self.retry
+    }
+
+    /// Active health-check configuration for this upstream pool.
+    #[must_use]
+    pub const fn health_check(&self) -> &HealthCheckConfig {
+        &self.health_check
     }
 
     /// Configured backends in pool order.
@@ -135,8 +148,15 @@ impl Pool {
     ///
     /// Returns [`SelectError::NoEligibleBackend`] if no backend is eligible.
     pub fn select(&self, exclude: &[usize]) -> Result<Selection, SelectError> {
+        let start_healthy = self.health_check.start_healthy;
         let eligible: Vec<usize> = (0..self.backends.len())
-            .filter(|idx| !exclude.contains(idx))
+            .filter(|idx| {
+                !exclude.contains(idx)
+                    && self
+                        .backends
+                        .get(*idx)
+                        .is_some_and(|b| b.is_healthy(start_healthy))
+            })
             .collect();
 
         let Some(idx) = self.balancer.pick(&self.backends, &eligible) else {
@@ -147,11 +167,23 @@ impl Pool {
             return Err(SelectError::NoEligibleBackend);
         };
 
+        self.all_unhealthy_logged.store(false, Ordering::Release);
         let inflight = backend.acquire_inflight();
         Ok(Selection {
             backend: Arc::clone(backend),
             index: idx,
             inflight,
         })
+    }
+
+    /// Mark that the all-unhealthy transition has been logged; returns `true`
+    /// only on the first call since the pool last had a healthy backend.
+    pub fn mark_all_unhealthy_logged(&self) -> bool {
+        !self.all_unhealthy_logged.swap(true, Ordering::AcqRel)
+    }
+
+    /// Reset the all-unhealthy log deduplication flag when a backend recovers.
+    pub fn clear_all_unhealthy_logged(&self) {
+        self.all_unhealthy_logged.store(false, Ordering::Release);
     }
 }

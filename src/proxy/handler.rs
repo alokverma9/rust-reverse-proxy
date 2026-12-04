@@ -71,15 +71,16 @@ impl ProxyHandler {
                 }
                 Err(fail) => {
                     let outcome = fail.err.outcome();
-                    (
-                        fail.err
-                            .into_response(&request_id)
-                            .map(|b| b.map_err(BoxError::from).boxed()),
-                        fail.path,
-                        fail.upstream,
-                        outcome,
-                        None,
-                    )
+                    let mut resp = fail
+                        .err
+                        .into_response(&request_id)
+                        .map(|b| b.map_err(BoxError::from).boxed());
+                    if let Some(secs) = fail.retry_after_secs
+                        && let Ok(val) = http::HeaderValue::from_str(&secs.to_string())
+                    {
+                        resp.headers_mut().insert(header::RETRY_AFTER, val);
+                    }
+                    (resp, fail.path, fail.upstream, outcome, None)
                 }
             };
 
@@ -104,6 +105,7 @@ struct DispatchFailure {
     err: ProxyError,
     upstream: Arc<str>,
     path: String,
+    retry_after_secs: Option<u64>,
 }
 
 async fn dispatch_request(
@@ -210,13 +212,7 @@ async fn forward_with_retries(
 
     for attempt in 0..ctx.max_attempts {
         let Ok(selection) = ctx.pool.select(&tried_indices) else {
-            return Err(no_more_backends_error(
-                attempt,
-                last_err,
-                ctx.request_id,
-                ctx.upstream_name,
-                ctx.normalized_path,
-            ));
+            return Err(no_more_backends_error(attempt, last_err, &ctx));
         };
         let Some(attempt_req) =
             build_attempt_request(attempt, ctx.max_attempts, &mut parts, &mut first_body)
@@ -225,6 +221,7 @@ async fn forward_with_retries(
                 err: ProxyError::Internal,
                 upstream: ctx.upstream_name,
                 path: ctx.normalized_path,
+                retry_after_secs: None,
             });
         };
 
@@ -271,40 +268,36 @@ async fn forward_with_retries(
         }
     }
 
-    Err(no_more_backends_error(
-        ctx.max_attempts,
-        last_err,
-        ctx.request_id,
-        ctx.upstream_name,
-        ctx.normalized_path,
-    ))
+    Err(no_more_backends_error(ctx.max_attempts, last_err, &ctx))
 }
 
 fn no_more_backends_error(
     attempt: usize,
     last_err: Option<ClientError>,
-    request_id: &RequestId,
-    upstream_name: Arc<str>,
-    normalized_path: String,
+    ctx: &ForwardAttemptContext<'_>,
 ) -> DispatchFailure {
     if attempt > 0
         && let Some(err) = last_err
     {
         return DispatchFailure {
             err: ProxyError::from(err),
-            upstream: upstream_name,
-            path: normalized_path,
+            upstream: Arc::clone(&ctx.upstream_name),
+            path: ctx.normalized_path.clone(),
+            retry_after_secs: None,
         };
     }
-    warn!(
-        request_id = %request_id,
-        upstream = %upstream_name,
-        "no eligible backend in upstream pool"
-    );
+    if ctx.pool.mark_all_unhealthy_logged() {
+        warn!(
+            request_id = %ctx.request_id,
+            upstream = %ctx.upstream_name,
+            "all backends in upstream pool are unhealthy; failing closed with 503"
+        );
+    }
     DispatchFailure {
         err: ProxyError::NoHealthyUpstream,
-        upstream: upstream_name,
-        path: normalized_path,
+        upstream: Arc::clone(&ctx.upstream_name),
+        path: ctx.normalized_path.clone(),
+        retry_after_secs: Some(ctx.pool.health_check().interval.as_secs().max(1)),
     }
 }
 
@@ -332,6 +325,7 @@ fn upstream_failure(
         err: proxy_err,
         upstream: upstream_name,
         path: normalized_path,
+        retry_after_secs: None,
     }
 }
 
@@ -346,6 +340,7 @@ fn check_request_limits(
             err: ProxyError::MethodNotAllowed,
             upstream: Arc::clone(none_upstream),
             path: raw_path.to_owned(),
+            retry_after_secs: None,
         });
     }
 
@@ -358,6 +353,7 @@ fn check_request_limits(
             err: ProxyError::UriTooLong,
             upstream: Arc::clone(none_upstream),
             path: raw_path.to_owned(),
+            retry_after_secs: None,
         });
     }
 
@@ -371,6 +367,7 @@ fn check_request_limits(
             err: ProxyError::RequestHeaderFieldsTooLarge,
             upstream: Arc::clone(none_upstream),
             path: raw_path.to_owned(),
+            retry_after_secs: None,
         });
     }
 
@@ -399,6 +396,7 @@ fn prepare_route(
             err: proxy_err,
             upstream: Arc::clone(&none_upstream),
             path: raw_path.clone(),
+            retry_after_secs: None,
         }
     })?;
 
@@ -407,6 +405,7 @@ fn prepare_route(
             err: ProxyError::BadRequest(err.to_string()),
             upstream: none_upstream,
             path: normalized_path,
+            retry_after_secs: None,
         });
     }
 
@@ -416,6 +415,7 @@ fn prepare_route(
             err: ProxyError::NoRoute,
             upstream: none_upstream,
             path: normalized_path,
+            retry_after_secs: None,
         });
     };
 
@@ -430,6 +430,7 @@ fn prepare_route(
             err: ProxyError::Internal,
             upstream: Arc::clone(&route.upstream),
             path: normalized_path,
+            retry_after_secs: None,
         });
     };
 
@@ -447,6 +448,7 @@ fn prepare_route(
             err: ProxyError::PayloadTooLarge,
             upstream: Arc::clone(&route.upstream),
             path: normalized_path,
+            retry_after_secs: None,
         });
     }
 

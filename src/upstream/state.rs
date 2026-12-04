@@ -74,6 +74,11 @@ impl RuntimeState {
     pub fn pool(&self, name: &str) -> Option<&Arc<Pool>> {
         self.upstreams.get(name)
     }
+
+    /// Iterate over all configured upstream [`Pool`]s.
+    pub fn pools(&self) -> impl Iterator<Item = &Arc<Pool>> {
+        self.upstreams.values()
+    }
 }
 
 /// Build a [`SharedState`] initialized from `cfg`.

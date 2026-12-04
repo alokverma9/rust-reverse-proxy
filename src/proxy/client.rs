@@ -267,6 +267,18 @@ impl BackendTarget {
     pub fn authority(&self) -> &str {
         &self.authority
     }
+
+    /// Return the parsed URI scheme.
+    #[must_use]
+    pub const fn scheme(&self) -> &http::uri::Scheme {
+        &self.scheme
+    }
+
+    /// Return the parsed URI authority.
+    #[must_use]
+    pub const fn authority_ref(&self) -> &http::uri::Authority {
+        &self.http_authority
+    }
 }
 
 /// Build the full upstream [`Uri`] by combining `backend`'s scheme/authority
