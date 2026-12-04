@@ -5,8 +5,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
+use bytes::Bytes;
 use http::{Method, Request, Response, Uri, header};
-use http_body_util::{BodyExt, Limited};
+use http_body::Body;
+use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Incoming;
 use tracing::{info, warn};
 
@@ -15,7 +17,7 @@ use crate::observability::request_id::RequestId;
 use crate::proxy::body::{BodyObserver, ObservedBody};
 use crate::proxy::client::{BoxError, ClientError, ProxyBody};
 use crate::proxy::error::ProxyError;
-use crate::resilience::EffectiveTimeouts;
+use crate::resilience::{EffectiveTimeouts, headers_indicate_body};
 use crate::routing::{extract_request_host, normalize_path};
 use crate::upstream::{InflightGuard, RuntimeState, SharedState, new_shared_state};
 
@@ -106,63 +108,222 @@ async fn dispatch_request(
         prepare_route(&mut req, request_id, state)?;
     let upstream_name = Arc::clone(pool.name());
 
-    let Ok(selection) = pool.select(&[]) else {
+    let has_body = !req.body().is_end_stream() || headers_indicate_body(req.headers());
+    let can_retry = pool.retry().is_eligible(req.method(), has_body);
+    let max_attempts = if can_retry {
+        usize::from(pool.retry().max_attempts.min(3))
+    } else {
+        1
+    };
+
+    let ctx = ForwardAttemptContext {
+        pool: &pool,
+        peer_ip: peer_addr.ip(),
+        request_id,
+        state,
+        timeouts,
+        max_body_bytes,
+        can_retry,
+        max_attempts,
+        upstream_name,
+        normalized_path,
+    };
+    forward_with_retries(req, ctx).await
+}
+
+struct ForwardAttemptContext<'a> {
+    pool: &'a crate::upstream::Pool,
+    peer_ip: std::net::IpAddr,
+    request_id: &'a RequestId,
+    state: &'a RuntimeState,
+    timeouts: EffectiveTimeouts,
+    max_body_bytes: u64,
+    can_retry: bool,
+    max_attempts: usize,
+    upstream_name: Arc<str>,
+    normalized_path: String,
+}
+
+fn build_attempt_request(
+    attempt: usize,
+    max_attempts: usize,
+    parts: &mut Option<http::request::Parts>,
+    first_body: &mut Option<ProxyBody>,
+) -> Option<Request<ProxyBody>> {
+    let attempt_parts = if attempt + 1 < max_attempts {
+        parts.clone()
+    } else {
+        parts.take()
+    }?;
+    let attempt_body = first_body
+        .take()
+        .unwrap_or_else(|| Empty::<Bytes>::new().map_err(BoxError::from).boxed());
+    Some(Request::from_parts(attempt_parts, attempt_body))
+}
+
+fn can_retry_after_error(
+    ctx: &ForwardAttemptContext<'_>,
+    err: &ClientError,
+    attempt: usize,
+    total_deadline: Option<tokio::time::Instant>,
+    backend_auth: &str,
+) -> bool {
+    let total_expired = total_deadline.is_some_and(|d| tokio::time::Instant::now() >= d);
+    if ctx.can_retry && err.is_retryable() && !total_expired && attempt + 1 < ctx.max_attempts {
+        warn!(
+            request_id = %ctx.request_id,
+            upstream = %ctx.upstream_name,
+            backend = %backend_auth,
+            attempt = attempt + 1,
+            error = %err,
+            "retrying idempotent request on another backend"
+        );
+        true
+    } else {
+        false
+    }
+}
+
+async fn forward_with_retries(
+    req: Request<Incoming>,
+    ctx: ForwardAttemptContext<'_>,
+) -> Result<(Response<ProxyBody>, String, Arc<str>, Option<InflightGuard>), DispatchFailure> {
+    let (parts, body) = req.into_parts();
+    let body_limit = usize::try_from(ctx.max_body_bytes).unwrap_or(usize::MAX);
+    let mut first_body = Some(
+        Limited::new(body, body_limit)
+            .map_err(BoxError::from)
+            .boxed(),
+    );
+    let mut parts = Some(parts);
+    let total_deadline = ctx.timeouts.total.map(|d| tokio::time::Instant::now() + d);
+    let mut tried_indices = Vec::with_capacity(ctx.max_attempts);
+    let mut last_err: Option<ClientError> = None;
+
+    for attempt in 0..ctx.max_attempts {
+        let Ok(selection) = ctx.pool.select(&tried_indices) else {
+            return Err(no_more_backends_error(
+                attempt,
+                last_err,
+                ctx.request_id,
+                ctx.upstream_name,
+                ctx.normalized_path,
+            ));
+        };
+        let Some(attempt_req) =
+            build_attempt_request(attempt, ctx.max_attempts, &mut parts, &mut first_body)
+        else {
+            return Err(DispatchFailure {
+                err: ProxyError::Internal,
+                upstream: ctx.upstream_name,
+                path: ctx.normalized_path,
+            });
+        };
+
+        let res = ctx
+            .pool
+            .client()
+            .forward(
+                attempt_req,
+                &selection.backend.target,
+                ctx.peer_ip,
+                ctx.request_id,
+                ctx.state.preserve_host,
+                ctx.state.add_via,
+                &ctx.timeouts,
+                total_deadline,
+            )
+            .await;
+
+        match res {
+            Ok(resp) => {
+                return Ok((
+                    resp,
+                    ctx.normalized_path,
+                    ctx.upstream_name,
+                    Some(selection.inflight),
+                ));
+            }
+            Err(err) => {
+                let backend_auth = selection.backend.target.authority().to_owned();
+                drop(selection.inflight);
+                if can_retry_after_error(&ctx, &err, attempt, total_deadline, &backend_auth) {
+                    tried_indices.push(selection.index);
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(upstream_failure(
+                    err,
+                    ctx.request_id,
+                    ctx.upstream_name,
+                    &backend_auth,
+                    ctx.normalized_path,
+                ));
+            }
+        }
+    }
+
+    Err(no_more_backends_error(
+        ctx.max_attempts,
+        last_err,
+        ctx.request_id,
+        ctx.upstream_name,
+        ctx.normalized_path,
+    ))
+}
+
+fn no_more_backends_error(
+    attempt: usize,
+    last_err: Option<ClientError>,
+    request_id: &RequestId,
+    upstream_name: Arc<str>,
+    normalized_path: String,
+) -> DispatchFailure {
+    if attempt > 0
+        && let Some(err) = last_err
+    {
+        return DispatchFailure {
+            err: ProxyError::from(err),
+            upstream: upstream_name,
+            path: normalized_path,
+        };
+    }
+    warn!(
+        request_id = %request_id,
+        upstream = %upstream_name,
+        "no eligible backend in upstream pool"
+    );
+    DispatchFailure {
+        err: ProxyError::NoHealthyUpstream,
+        upstream: upstream_name,
+        path: normalized_path,
+    }
+}
+
+fn upstream_failure(
+    err: ClientError,
+    request_id: &RequestId,
+    upstream_name: Arc<str>,
+    backend_auth: &str,
+    normalized_path: String,
+) -> DispatchFailure {
+    let proxy_err = ProxyError::from(err);
+    if matches!(
+        proxy_err,
+        ProxyError::BadGateway(_) | ProxyError::UpstreamTimeout
+    ) {
         warn!(
             request_id = %request_id,
             upstream = %upstream_name,
-            "no eligible backend in upstream pool"
+            backend = %backend_auth,
+            error = %proxy_err,
+            "upstream request failed"
         );
-        return Err(DispatchFailure {
-            err: ProxyError::NoHealthyUpstream,
-            upstream: upstream_name,
-            path: normalized_path,
-        });
-    };
-
-    let total_deadline = timeouts.total.map(|d| tokio::time::Instant::now() + d);
-    let body_limit = usize::try_from(max_body_bytes).unwrap_or(usize::MAX);
-    let outbound = req.map(|b| Limited::new(b, body_limit).map_err(BoxError::from).boxed());
-
-    match pool
-        .client()
-        .forward(
-            outbound,
-            &selection.backend.target,
-            peer_addr.ip(),
-            request_id,
-            state.preserve_host,
-            state.add_via,
-            &timeouts,
-            total_deadline,
-        )
-        .await
-    {
-        Ok(resp) => Ok((
-            resp,
-            normalized_path,
-            upstream_name,
-            Some(selection.inflight),
-        )),
-        Err(err) => {
-            let proxy_err = ProxyError::from(err);
-            if matches!(
-                proxy_err,
-                ProxyError::BadGateway(_) | ProxyError::UpstreamTimeout
-            ) {
-                warn!(
-                    request_id = %request_id,
-                    upstream = %upstream_name,
-                    backend = %selection.backend.target.authority(),
-                    error = %proxy_err,
-                    "upstream request failed"
-                );
-            }
-            Err(DispatchFailure {
-                err: proxy_err,
-                upstream: upstream_name,
-                path: normalized_path,
-            })
-        }
+    }
+    DispatchFailure {
+        err: proxy_err,
+        upstream: upstream_name,
+        path: normalized_path,
     }
 }
 

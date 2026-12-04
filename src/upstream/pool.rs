@@ -7,6 +7,7 @@ use thiserror::Error;
 use crate::config::model::{TimeoutDefaults, TimeoutOverrides, UpstreamConfig};
 use crate::lb::Balancer;
 use crate::proxy::client::{ClientError, UpstreamClient};
+use crate::resilience::RetryPolicy;
 use crate::upstream::backend::{Backend, Weight};
 use crate::upstream::inflight::InflightGuard;
 
@@ -38,6 +39,7 @@ pub struct Pool {
     balancer: Balancer,
     client: UpstreamClient,
     timeouts: TimeoutOverrides,
+    retry: RetryPolicy,
 }
 
 impl Pool {
@@ -69,6 +71,7 @@ impl Pool {
             balancer,
             client,
             timeouts: cfg.timeouts.clone(),
+            retry: RetryPolicy::from_config(&cfg.retry),
         })
     }
 
@@ -86,6 +89,7 @@ impl Pool {
             balancer,
             client,
             timeouts: TimeoutOverrides::default(),
+            retry: RetryPolicy::default(),
         }
     }
 
@@ -99,6 +103,12 @@ impl Pool {
     #[must_use]
     pub const fn timeouts(&self) -> &TimeoutOverrides {
         &self.timeouts
+    }
+
+    /// Compiled idempotent retry policy for this upstream pool.
+    #[must_use]
+    pub const fn retry(&self) -> &RetryPolicy {
+        &self.retry
     }
 
     /// Configured backends in pool order.
