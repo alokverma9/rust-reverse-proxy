@@ -5,8 +5,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use http::{Method, Request, Response, Uri};
-use http_body_util::BodyExt;
+use http::{Method, Request, Response, Uri, header};
+use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use tracing::{info, warn};
 
@@ -102,7 +102,8 @@ async fn dispatch_request(
     request_id: &RequestId,
     state: &RuntimeState,
 ) -> Result<(Response<ProxyBody>, String, Arc<str>, Option<InflightGuard>), DispatchFailure> {
-    let (normalized_path, timeouts, pool) = prepare_route(&mut req, request_id, state)?;
+    let (normalized_path, timeouts, max_body_bytes, pool) =
+        prepare_route(&mut req, request_id, state)?;
     let upstream_name = Arc::clone(pool.name());
 
     let Ok(selection) = pool.select(&[]) else {
@@ -119,7 +120,8 @@ async fn dispatch_request(
     };
 
     let total_deadline = timeouts.total.map(|d| tokio::time::Instant::now() + d);
-    let outbound = req.map(|b| b.map_err(BoxError::from).boxed());
+    let body_limit = usize::try_from(max_body_bytes).unwrap_or(usize::MAX);
+    let outbound = req.map(|b| Limited::new(b, body_limit).map_err(BoxError::from).boxed());
 
     match pool
         .client()
@@ -164,21 +166,57 @@ async fn dispatch_request(
     }
 }
 
+fn check_request_limits(
+    req: &Request<Incoming>,
+    raw_path: &str,
+    state: &RuntimeState,
+    none_upstream: &Arc<str>,
+) -> Result<(), DispatchFailure> {
+    if req.method() == Method::CONNECT {
+        return Err(DispatchFailure {
+            err: ProxyError::MethodNotAllowed,
+            upstream: Arc::clone(none_upstream),
+            path: raw_path.to_owned(),
+        });
+    }
+
+    let uri_len = req
+        .uri()
+        .path_and_query()
+        .map_or(raw_path.len(), |pq| pq.as_str().len());
+    if uri_len > state.max_uri_bytes {
+        return Err(DispatchFailure {
+            err: ProxyError::UriTooLong,
+            upstream: Arc::clone(none_upstream),
+            path: raw_path.to_owned(),
+        });
+    }
+
+    let header_bytes: usize = req
+        .headers()
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 4)
+        .sum();
+    if req.headers().len() > 100 || header_bytes > state.max_header_bytes {
+        return Err(DispatchFailure {
+            err: ProxyError::RequestHeaderFieldsTooLarge,
+            upstream: Arc::clone(none_upstream),
+            path: raw_path.to_owned(),
+        });
+    }
+
+    Ok(())
+}
+
 fn prepare_route(
     req: &mut Request<Incoming>,
     request_id: &RequestId,
     state: &RuntimeState,
-) -> Result<(String, EffectiveTimeouts, Arc<crate::upstream::Pool>), DispatchFailure> {
+) -> Result<(String, EffectiveTimeouts, u64, Arc<crate::upstream::Pool>), DispatchFailure> {
     let raw_path = req.uri().path().to_owned();
     let none_upstream: Arc<str> = Arc::from("-");
 
-    if req.method() == Method::CONNECT {
-        return Err(DispatchFailure {
-            err: ProxyError::MethodNotAllowed,
-            upstream: none_upstream,
-            path: raw_path,
-        });
-    }
+    check_request_limits(req, &raw_path, state, &none_upstream)?;
 
     let normalized_path = normalize_path(req.uri().path()).map_err(|err| {
         let proxy_err = ProxyError::BadRequest(err.to_string());
@@ -226,9 +264,26 @@ fn prepare_route(
         });
     };
 
+    let max_body_bytes = route
+        .max_request_body_bytes
+        .unwrap_or(state.default_max_request_body_bytes);
+    if let Some(content_length) = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        && content_length > max_body_bytes
+    {
+        return Err(DispatchFailure {
+            err: ProxyError::PayloadTooLarge,
+            upstream: Arc::clone(&route.upstream),
+            path: normalized_path,
+        });
+    }
+
     let timeouts =
         EffectiveTimeouts::resolve(&state.default_timeouts, pool.timeouts(), &route.timeouts);
-    Ok((normalized_path, timeouts, Arc::clone(pool)))
+    Ok((normalized_path, timeouts, max_body_bytes, Arc::clone(pool)))
 }
 
 fn set_normalized_path(uri: &mut Uri, normalized_path: &str) -> Result<(), http::Error> {

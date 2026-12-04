@@ -27,6 +27,12 @@ pub struct RuntimeState {
     pub access_log: bool,
     /// Global default timeouts.
     pub default_timeouts: TimeoutDefaults,
+    /// Maximum request URI length in bytes before returning `414`.
+    pub max_uri_bytes: usize,
+    /// Maximum total request header bytes before returning `431`.
+    pub max_header_bytes: usize,
+    /// Default maximum request body size in bytes before returning `413`.
+    pub default_max_request_body_bytes: u64,
 }
 
 impl RuntimeState {
@@ -51,6 +57,9 @@ impl RuntimeState {
             add_via: cfg.server.add_via,
             access_log: cfg.logging.access_log,
             default_timeouts: cfg.defaults.timeouts.clone(),
+            max_uri_bytes: cfg.server.max_uri_bytes,
+            max_header_bytes: cfg.server.max_header_bytes,
+            default_max_request_body_bytes: cfg.defaults.limits.max_request_body_bytes,
         })
     }
 
