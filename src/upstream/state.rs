@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use ipnet::IpNet;
 
 use crate::config::Config;
 use crate::config::model::TimeoutDefaults;
@@ -33,6 +34,8 @@ pub struct RuntimeState {
     pub max_header_bytes: usize,
     /// Default maximum request body size in bytes before returning `413`.
     pub default_max_request_body_bytes: u64,
+    /// Peer CIDRs trusted to supply `X-Forwarded-*` headers.
+    pub trusted_proxies: Vec<IpNet>,
 }
 
 impl RuntimeState {
@@ -60,6 +63,7 @@ impl RuntimeState {
             max_uri_bytes: cfg.server.max_uri_bytes,
             max_header_bytes: cfg.server.max_header_bytes,
             default_max_request_body_bytes: cfg.defaults.limits.max_request_body_bytes,
+            trusted_proxies: cfg.server.trusted_proxies.clone(),
         })
     }
 
