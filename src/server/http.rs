@@ -27,7 +27,9 @@ pub fn build_http_builder(cfg: &ServerConfig) -> auto::Builder<TokioExecutor> {
         .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(cfg.header_read_timeout)
-        .max_buf_size(cfg.max_header_bytes)
+        // hyper panics if `max_buf_size` is below its internal 8 KiB minimum;
+        // `ProxyHandler` enforces smaller `max_header_bytes` limits explicitly.
+        .max_buf_size(cfg.max_header_bytes.max(8 * 1024))
         .keep_alive(true);
 
     let max_header_list_size = u32::try_from(cfg.http2.max_header_list_size).unwrap_or(u32::MAX);
