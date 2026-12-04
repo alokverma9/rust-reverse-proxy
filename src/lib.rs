@@ -13,6 +13,7 @@ pub mod error;
 pub mod lb;
 pub mod observability;
 pub mod proxy;
+pub mod resilience;
 pub mod routing;
 pub mod server;
 pub mod upstream;

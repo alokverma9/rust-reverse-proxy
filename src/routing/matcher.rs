@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use http::{Request, header};
 
-use crate::config::model::RouteConfig;
+use crate::config::model::{RouteConfig, TimeoutOverrides};
 
 /// Host matching rule compiled from [`RouteConfig::host`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +66,8 @@ pub struct CompiledRoute {
     pub rewrite_prefix: Option<Box<str>>,
     /// Optional per-route request body limit override.
     pub max_request_body_bytes: Option<u64>,
+    /// Optional per-route timeout overrides.
+    pub timeouts: TimeoutOverrides,
 }
 
 /// Immutable compiled routing table.
@@ -97,6 +99,7 @@ impl Router {
                 strip_prefix: r.strip_prefix.as_deref().map(Into::into),
                 rewrite_prefix: r.rewrite_prefix.as_deref().map(Into::into),
                 max_request_body_bytes: r.max_request_body_bytes,
+                timeouts: r.timeouts.clone(),
             };
             match &compiled.host {
                 HostPattern::Exact(_) => exact.push(compiled),

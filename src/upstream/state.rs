@@ -6,6 +6,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 
 use crate::config::Config;
+use crate::config::model::TimeoutDefaults;
 use crate::proxy::client::ClientError;
 use crate::routing::{CompiledRoute, Router};
 use crate::upstream::pool::Pool;
@@ -24,6 +25,8 @@ pub struct RuntimeState {
     pub add_via: bool,
     /// Emit structured access log events.
     pub access_log: bool,
+    /// Global default timeouts.
+    pub default_timeouts: TimeoutDefaults,
 }
 
 impl RuntimeState {
@@ -37,7 +40,7 @@ impl RuntimeState {
         let mut upstreams = HashMap::with_capacity(cfg.upstreams.len());
 
         for u_cfg in &cfg.upstreams {
-            let pool = Arc::new(Pool::from_config(u_cfg)?);
+            let pool = Arc::new(Pool::from_config(u_cfg, &cfg.defaults.timeouts)?);
             upstreams.insert(Arc::clone(pool.name()), pool);
         }
 
@@ -47,6 +50,7 @@ impl RuntimeState {
             preserve_host: cfg.server.preserve_host,
             add_via: cfg.server.add_via,
             access_log: cfg.logging.access_log,
+            default_timeouts: cfg.defaults.timeouts.clone(),
         })
     }
 

@@ -6,14 +6,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use http::{Method, Request, Response, Uri};
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::observability::request_id::RequestId;
 use crate::proxy::body::{BodyObserver, ObservedBody};
-use crate::proxy::client::{ClientError, ProxyBody};
+use crate::proxy::client::{BoxError, ClientError, ProxyBody};
 use crate::proxy::error::ProxyError;
+use crate::resilience::EffectiveTimeouts;
 use crate::routing::{extract_request_host, normalize_path};
 use crate::upstream::{InflightGuard, RuntimeState, SharedState, new_shared_state};
 
@@ -63,7 +65,9 @@ impl ProxyHandler {
             match dispatch_request(req, peer_addr, &request_id, &state).await {
                 Ok(ok) => ok,
                 Err(fail) => (
-                    fail.err.into_response(&request_id),
+                    fail.err
+                        .into_response(&request_id)
+                        .map(|b| b.map_err(BoxError::from).boxed()),
                     fail.path,
                     fail.upstream,
                     None,
@@ -98,7 +102,7 @@ async fn dispatch_request(
     request_id: &RequestId,
     state: &RuntimeState,
 ) -> Result<(Response<ProxyBody>, String, Arc<str>, Option<InflightGuard>), DispatchFailure> {
-    let (normalized_path, pool) = prepare_route(&mut req, request_id, state)?;
+    let (normalized_path, timeouts, pool) = prepare_route(&mut req, request_id, state)?;
     let upstream_name = Arc::clone(pool.name());
 
     let Ok(selection) = pool.select(&[]) else {
@@ -114,15 +118,20 @@ async fn dispatch_request(
         });
     };
 
+    let total_deadline = timeouts.total.map(|d| tokio::time::Instant::now() + d);
+    let outbound = req.map(|b| b.map_err(BoxError::from).boxed());
+
     match pool
         .client()
         .forward(
-            req,
+            outbound,
             &selection.backend.target,
             peer_addr.ip(),
             request_id,
             state.preserve_host,
             state.add_via,
+            &timeouts,
+            total_deadline,
         )
         .await
     {
@@ -134,7 +143,10 @@ async fn dispatch_request(
         )),
         Err(err) => {
             let proxy_err = ProxyError::from(err);
-            if matches!(proxy_err, ProxyError::BadGateway(_)) {
+            if matches!(
+                proxy_err,
+                ProxyError::BadGateway(_) | ProxyError::UpstreamTimeout
+            ) {
                 warn!(
                     request_id = %request_id,
                     upstream = %upstream_name,
@@ -156,7 +168,7 @@ fn prepare_route(
     req: &mut Request<Incoming>,
     request_id: &RequestId,
     state: &RuntimeState,
-) -> Result<(String, Arc<crate::upstream::Pool>), DispatchFailure> {
+) -> Result<(String, EffectiveTimeouts, Arc<crate::upstream::Pool>), DispatchFailure> {
     let raw_path = req.uri().path().to_owned();
     let none_upstream: Arc<str> = Arc::from("-");
 
@@ -214,7 +226,9 @@ fn prepare_route(
         });
     };
 
-    Ok((normalized_path, Arc::clone(pool)))
+    let timeouts =
+        EffectiveTimeouts::resolve(&state.default_timeouts, pool.timeouts(), &route.timeouts);
+    Ok((normalized_path, timeouts, Arc::clone(pool)))
 }
 
 fn set_normalized_path(uri: &mut Uri, normalized_path: &str) -> Result<(), http::Error> {

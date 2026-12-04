@@ -1,26 +1,33 @@
 //! Pooled HTTP upstream client built on `hyper_util::client::legacy`.
 
+use std::error::Error as StdError;
+use std::io::ErrorKind;
 use std::net::IpAddr;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::uri::PathAndQuery;
 use http::{Method, Request, Response, Uri};
-use http_body_util::BodyExt;
 use http_body_util::combinators::BoxBody;
-use hyper::body::Incoming;
+use http_body_util::{BodyExt, LengthLimitError};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use thiserror::Error;
+use tokio::time::Instant;
 
 use crate::config::model::PoolConfig;
 use crate::observability::request_id::RequestId;
 use crate::proxy::headers::{
     RequestHeaderPolicy, rewrite_request_headers, rewrite_response_headers,
 };
+use crate::resilience::{EffectiveTimeouts, IdleTimeoutBody};
+
+/// Type-erased error used for streaming request and response bodies.
+pub type BoxError = Box<dyn StdError + Send + Sync>;
 
 /// Type-erased streaming HTTP body used across the proxy pipeline.
-pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
+pub type ProxyBody = BoxBody<Bytes, BoxError>;
 
 /// Errors produced when building or invoking the upstream HTTP client.
 #[derive(Debug, Error)]
@@ -43,9 +50,95 @@ pub enum ClientError {
     #[error("failed to build upstream URI: {0}")]
     InvalidUpstreamUri(#[from] http::Error),
 
+    /// Request body exceeded configured `max_request_body_bytes` while streaming.
+    #[error("request body exceeds configured limit")]
+    BodyTooLarge,
+
+    /// Upstream TCP/TLS connect timed out.
+    #[error("upstream connect timed out")]
+    ConnectTimeout,
+
+    /// Upstream did not return response headers within the configured timeout.
+    #[error("upstream response header timed out")]
+    ResponseHeaderTimeout,
+
     /// Upstream connection or protocol failure before response headers arrived.
     #[error("upstream request failed: {0}")]
-    Upstream(#[from] hyper_util::client::legacy::Error),
+    Upstream(hyper_util::client::legacy::Error),
+}
+
+impl ClientError {
+    /// Returns `true` if this pre-response failure is safe to retry on another backend.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::ConnectTimeout => true,
+            Self::Upstream(err) => err.is_connect(),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if this error was caused by a timeout.
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            Self::ConnectTimeout | Self::ResponseHeaderTimeout => true,
+            Self::Upstream(err) => is_timeout_error(err),
+            _ => false,
+        }
+    }
+}
+
+impl From<hyper_util::client::legacy::Error> for ClientError {
+    fn from(err: hyper_util::client::legacy::Error) -> Self {
+        if has_error_in_chain::<LengthLimitError>(&err)
+            || error_chain_contains(&err, "length limit exceeded")
+        {
+            return Self::BodyTooLarge;
+        }
+        if err.is_connect() && is_timeout_error(&err) {
+            return Self::ConnectTimeout;
+        }
+        Self::Upstream(err)
+    }
+}
+
+fn has_error_in_chain<T: StdError + 'static>(err: &(dyn StdError + 'static)) -> bool {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if e.is::<T>() {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+fn error_chain_contains(err: &(dyn StdError + 'static), needle: &str) -> bool {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if e.to_string().contains(needle) {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+fn is_timeout_error(err: &(dyn StdError + 'static)) -> bool {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if e.is::<tokio::time::error::Elapsed>() {
+            return true;
+        }
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && io_err.kind() == ErrorKind::TimedOut
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
 }
 
 /// Pooled HTTP client for forwarding requests to upstream backends.
@@ -55,11 +148,12 @@ pub struct UpstreamClient {
 }
 
 impl UpstreamClient {
-    /// Create a new pooled client honoring [`PoolConfig`] idle settings.
+    /// Create a new pooled client honoring [`PoolConfig`] idle settings and `connect_timeout`.
     #[must_use]
-    pub fn new(pool: &PoolConfig) -> Self {
+    pub fn new(pool: &PoolConfig, connect_timeout: Duration) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
+        connector.set_connect_timeout(Some(connect_timeout));
 
         let inner = Client::builder(TokioExecutor::new())
             .timer(TokioTimer::new())
@@ -71,21 +165,26 @@ impl UpstreamClient {
     }
 
     /// Forward an inbound HTTP request to `backend`, rewriting headers and
-    /// preserving streaming request/response bodies.
+    /// enforcing connect, response-header, idle, and optional total timeouts.
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::MethodNotAllowed`] for `CONNECT` requests,
     /// [`ClientError::InvalidUpstreamUri`] if the target URI cannot be built,
+    /// [`ClientError::BodyTooLarge`] if the streaming request body exceeds its limit,
+    /// [`ClientError::ConnectTimeout`] or [`ClientError::ResponseHeaderTimeout`] on timeout,
     /// or [`ClientError::Upstream`] if connecting or sending headers fails.
+    #[allow(clippy::too_many_arguments)] // reason: forwarding context grouped in later policy refactor
     pub async fn forward(
         &self,
-        mut req: Request<Incoming>,
+        mut req: Request<ProxyBody>,
         backend: &BackendTarget,
         peer_ip: IpAddr,
         request_id: &RequestId,
         preserve_host: bool,
         add_via: bool,
+        timeouts: &EffectiveTimeouts,
+        total_deadline: Option<Instant>,
     ) -> Result<Response<ProxyBody>, ClientError> {
         if req.method() == Method::CONNECT {
             return Err(ClientError::MethodNotAllowed);
@@ -106,12 +205,17 @@ impl UpstreamClient {
             },
         );
 
-        let outbound = req.map(BodyExt::boxed);
-        let resp = self.inner.request(outbound).await?;
+        let header_budget = timeouts.response_header_budget(total_deadline);
+        let resp = tokio::time::timeout(header_budget, self.inner.request(req))
+            .await
+            .map_err(|_| ClientError::ResponseHeaderTimeout)??;
 
         let (mut parts, body) = resp.into_parts();
         rewrite_response_headers(&mut parts.headers, request_id, add_via);
-        Ok(Response::from_parts(parts, body.boxed()))
+        let timed_body = IdleTimeoutBody::new(body, timeouts.idle, total_deadline)
+            .map_err(BoxError::from)
+            .boxed();
+        Ok(Response::from_parts(parts, timed_body))
     }
 }
 

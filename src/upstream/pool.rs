@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::config::model::UpstreamConfig;
+use crate::config::model::{TimeoutDefaults, TimeoutOverrides, UpstreamConfig};
 use crate::lb::Balancer;
 use crate::proxy::client::{ClientError, UpstreamClient};
 use crate::upstream::backend::{Backend, Weight};
@@ -37,15 +37,19 @@ pub struct Pool {
     backends: Vec<Arc<Backend>>,
     balancer: Balancer,
     client: UpstreamClient,
+    timeouts: TimeoutOverrides,
 }
 
 impl Pool {
-    /// Construct a [`Pool`] from [`UpstreamConfig`].
+    /// Construct a [`Pool`] from [`UpstreamConfig`] and global [`TimeoutDefaults`].
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::InvalidBackendUrl`] if any backend URL is invalid.
-    pub fn from_config(cfg: &UpstreamConfig) -> Result<Self, ClientError> {
+    pub fn from_config(
+        cfg: &UpstreamConfig,
+        defaults: &TimeoutDefaults,
+    ) -> Result<Self, ClientError> {
         let mut backends = Vec::with_capacity(cfg.backends.len());
         let mut weights = Vec::with_capacity(cfg.backends.len());
 
@@ -56,13 +60,15 @@ impl Pool {
         }
 
         let balancer = Balancer::from_algorithm(cfg.algorithm, &weights);
-        let client = UpstreamClient::new(&cfg.pool);
+        let connect_timeout = cfg.timeouts.connect.unwrap_or(defaults.connect);
+        let client = UpstreamClient::new(&cfg.pool, connect_timeout);
 
         Ok(Self {
             name: Arc::from(cfg.name.as_str()),
             backends,
             balancer,
             client,
+            timeouts: cfg.timeouts.clone(),
         })
     }
 
@@ -79,6 +85,7 @@ impl Pool {
             backends,
             balancer,
             client,
+            timeouts: TimeoutOverrides::default(),
         }
     }
 
@@ -86,6 +93,12 @@ impl Pool {
     #[must_use]
     pub fn name(&self) -> &Arc<str> {
         &self.name
+    }
+
+    /// Per-upstream timeout overrides.
+    #[must_use]
+    pub const fn timeouts(&self) -> &TimeoutOverrides {
+        &self.timeouts
     }
 
     /// Configured backends in pool order.

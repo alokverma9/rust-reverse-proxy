@@ -70,11 +70,32 @@ impl From<ClientError> for ProxyError {
     fn from(err: ClientError) -> Self {
         match err {
             ClientError::MethodNotAllowed => Self::MethodNotAllowed,
+            ClientError::BodyTooLarge => Self::PayloadTooLarge,
+            ClientError::ConnectTimeout | ClientError::ResponseHeaderTimeout => {
+                Self::UpstreamTimeout
+            }
+            ClientError::Upstream(ref inner) if inner_is_timeout(inner) => Self::UpstreamTimeout,
             ClientError::InvalidBackendUrl { .. }
             | ClientError::InvalidUpstreamUri(_)
             | ClientError::Upstream(_) => Self::BadGateway(err.to_string()),
         }
     }
+}
+
+fn inner_is_timeout(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if e.is::<tokio::time::error::Elapsed>() {
+            return true;
+        }
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && io_err.kind() == std::io::ErrorKind::TimedOut
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
 }
 
 impl ProxyError {
