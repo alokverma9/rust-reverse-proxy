@@ -8,6 +8,8 @@
     reason = "integration test support helpers"
 )]
 
+pub mod certs;
+
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -320,9 +322,56 @@ impl TestProxy {
     pub async fn shutdown(self) {
         self.cancel.cancel();
         let _ = self.running.accept_task.await;
+        if let Some(tls_task) = self.running.tls_accept_task {
+            let _ = tls_task.await;
+        }
         self.running.tracker.close();
         self.running.tracker.wait().await;
     }
+}
+
+pub fn base_proxy_config(backend_url: &str) -> Config {
+    let mut cfg = Config::default();
+    cfg.server.listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.logging.access_log = false;
+    cfg.upstreams.push(UpstreamConfig {
+        name: "test".to_owned(),
+        algorithm: LbAlgorithm::default(),
+        backends: vec![BackendConfig {
+            url: backend_url.to_owned(),
+            weight: None,
+        }],
+        timeouts: TimeoutOverrides::default(),
+        pool: PoolConfig::default(),
+        tls: None,
+        health_check: HealthCheckConfig::default(),
+        circuit_breaker: CircuitBreakerConfig::default(),
+        retry: RetryConfig::default(),
+    });
+    cfg.routes.push(RouteConfig {
+        name: "default".to_owned(),
+        host: None,
+        path_prefix: "/".to_owned(),
+        upstream: "test".to_owned(),
+        strip_prefix: None,
+        rewrite_prefix: None,
+        max_request_body_bytes: None,
+        timeouts: TimeoutOverrides::default(),
+        rate_limit: None,
+        auth: None,
+        transform: TransformConfig::default(),
+    });
+    cfg
+}
+
+pub async fn shutdown_proxy(running: RunningProxy, cancel: CancellationToken) {
+    cancel.cancel();
+    let _ = running.accept_task.await;
+    if let Some(tls_task) = running.tls_accept_task {
+        let _ = tls_task.await;
+    }
+    running.tracker.close();
+    running.tracker.wait().await;
 }
 
 pub async fn send_http1(addr: SocketAddr, req: Request<Full<Bytes>>) -> Response<Incoming> {
