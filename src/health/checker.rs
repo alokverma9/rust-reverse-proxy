@@ -18,6 +18,7 @@ use tracing::{error, info, warn};
 
 use crate::config::model::HealthCheckConfig;
 use crate::health::state::{HealthStateMachine, HealthStatus, StatusMatcher};
+use crate::observability::metrics::{HealthCheckResult, record_health_check, set_backend_healthy};
 use crate::proxy::client::BackendTarget;
 use crate::tls::{TlsError, build_upstream_connector};
 use crate::upstream::Pool;
@@ -122,8 +123,8 @@ impl HealthChecker {
 
             join_set.spawn(async move {
                 let _permit = permit;
-                let ok = probe_backend(&client, &target, &path, timeout, &matcher).await;
-                (idx, ok)
+                let res = probe_backend(&client, &target, &path, timeout, &matcher).await;
+                (idx, res)
             });
         }
 
@@ -138,15 +139,15 @@ impl HealthChecker {
                     let Some(joined) = res else {
                         break;
                     };
-                    if let Ok((idx, ok)) = joined {
-                        self.apply_probe_result(idx, ok);
+                    if let Ok((idx, res)) = joined {
+                        self.apply_probe_result(idx, res);
                     }
                 }
             }
         }
     }
 
-    fn apply_probe_result(&mut self, idx: usize, ok: bool) {
+    fn apply_probe_result(&mut self, idx: usize, result: HealthCheckResult) {
         let Some(machine) = self.machines.get_mut(idx) else {
             return;
         };
@@ -154,6 +155,8 @@ impl HealthChecker {
             return;
         };
 
+        record_health_check(self.pool.name(), &backend.url, result);
+        let ok = result == HealthCheckResult::Ok;
         let transition = if ok {
             machine.record_success()
         } else {
@@ -162,6 +165,11 @@ impl HealthChecker {
 
         if let Some(t) = transition {
             backend.shared.set_health_status(t.to);
+            set_backend_healthy(
+                self.pool.name(),
+                &backend.url,
+                t.to == HealthStatus::Healthy,
+            );
             if t.to == HealthStatus::Healthy {
                 self.pool.clear_all_unhealthy_logged();
                 info!(
@@ -211,9 +219,9 @@ async fn probe_backend(
     path: &str,
     timeout: Duration,
     matcher: &StatusMatcher,
-) -> bool {
+) -> HealthCheckResult {
     let Some(uri) = build_probe_uri(target, path) else {
-        return false;
+        return HealthCheckResult::Fail;
     };
 
     let Ok(req) = Request::builder()
@@ -222,13 +230,14 @@ async fn probe_backend(
         .header(http::header::USER_AGENT, HEALTH_USER_AGENT)
         .body(Empty::<Bytes>::new())
     else {
-        return false;
+        return HealthCheckResult::Fail;
     };
 
-    matches!(
-        tokio::time::timeout(timeout, client.request(req)).await,
-        Ok(Ok(resp)) if matcher.matches(resp.status())
-    )
+    match tokio::time::timeout(timeout, client.request(req)).await {
+        Ok(Ok(resp)) if matcher.matches(resp.status()) => HealthCheckResult::Ok,
+        Ok(_) => HealthCheckResult::Fail,
+        Err(_) => HealthCheckResult::Timeout,
+    }
 }
 
 fn build_probe_uri(target: &BackendTarget, path: &str) -> Option<Uri> {

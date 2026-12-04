@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::config::model::ServerConfig;
+use crate::observability::metrics::{TlsVersionLabel, record_tls_handshake};
 
 /// Build a configured `hyper_util` HTTP/1.1 + HTTP/2 connection builder
 /// from [`ServerConfig`].
@@ -104,17 +105,36 @@ pub async fn serve_tls_connection<F, Fut, B>(
     let tls_stream = match tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await {
         Ok(Ok(tls_stream)) => tls_stream,
         Ok(Err(err)) => {
-            debug!(peer = %peer_addr, error = %err, outcome = "handshake_error", "TLS handshake failed");
+            record_tls_handshake(false, TlsVersionLabel::Unknown);
+            debug!(
+                event = "tls_handshake_failed",
+                peer = %peer_addr,
+                error = %err,
+                reason = "handshake_error",
+                "TLS handshake failed"
+            );
             return;
         }
         Err(_) => {
-            warn!(peer = %peer_addr, outcome = "handshake_timeout", "TLS handshake timed out");
+            record_tls_handshake(false, TlsVersionLabel::Unknown);
+            warn!(
+                event = "tls_handshake_failed",
+                peer = %peer_addr,
+                reason = "handshake_timeout",
+                "TLS handshake failed"
+            );
             return;
         }
     };
 
     let (_, session) = tls_stream.get_ref();
     let version = session.protocol_version();
+    let version_label = match version {
+        Some(rustls::ProtocolVersion::TLSv1_2) => TlsVersionLabel::V1_2,
+        Some(rustls::ProtocolVersion::TLSv1_3) => TlsVersionLabel::V1_3,
+        _ => TlsVersionLabel::Unknown,
+    };
+    record_tls_handshake(true, version_label);
     let alpn = session
         .alpn_protocol()
         .map(|proto| String::from_utf8_lossy(proto).into_owned());

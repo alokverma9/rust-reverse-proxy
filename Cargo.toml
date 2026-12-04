@@ -8,6 +8,7 @@ description = "A production-grade reverse proxy and API gateway in Rust"
 
 [dependencies]
 arc-swap = "1.9.5"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 governor = "0.10.4"
@@ -32,6 +33,8 @@ hyper-util = { version = "0.1.21", features = [
   "tokio",
 ] }
 ipnet = { version = "2.12.3", features = ["serde"] }
+metrics = "0.25.1"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 pin-project-lite = "0.2.19"
 rustls = { version = "0.23.47", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
@@ -53,6 +56,8 @@ tokio = { version = "1.54.1", features = [
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 toml = "0.9.8"
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.6.8", features = ["limit", "set-header", "trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json", "registry"] }
 uuid = { version = "1.29.3", features = ["v7"] }

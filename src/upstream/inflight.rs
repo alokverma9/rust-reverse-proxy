@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use crate::observability::metrics::set_backend_inflight;
 use crate::upstream::backend::BackendShared;
 
 /// RAII guard that increments a backend's in-flight request counter on
@@ -16,14 +17,24 @@ impl InflightGuard {
     /// Increment `shared.inflight` and return a guard that decrements it on drop.
     #[must_use]
     pub(crate) fn acquire(shared: Arc<BackendShared>) -> Self {
-        shared.inflight.fetch_add(1, Ordering::AcqRel);
+        let count = shared.inflight.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some((ref upstream, ref backend)) = shared.labels {
+            set_backend_inflight(upstream, backend, count);
+        }
         Self { shared }
     }
 }
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        self.shared.inflight.fetch_sub(1, Ordering::AcqRel);
+        let count = self
+            .shared
+            .inflight
+            .fetch_sub(1, Ordering::AcqRel)
+            .saturating_sub(1);
+        if let Some((ref upstream, ref backend)) = self.shared.labels {
+            set_backend_inflight(upstream, backend, count);
+        }
     }
 }
 

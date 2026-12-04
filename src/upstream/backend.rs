@@ -39,6 +39,7 @@ pub struct BackendShared {
     pub(crate) inflight: AtomicUsize,
     pub(crate) health: AtomicU8,
     pub(crate) breaker: Arc<CircuitBreaker>,
+    pub(crate) labels: Option<(Arc<str>, Arc<str>)>,
 }
 
 impl Default for BackendShared {
@@ -62,6 +63,26 @@ impl BackendShared {
             inflight: AtomicUsize::new(0),
             health: AtomicU8::new(HealthStatus::Unknown as u8),
             breaker: Arc::new(CircuitBreaker::new(breaker_cfg)),
+            labels: None,
+        }
+    }
+
+    /// Create a fresh [`BackendShared`] with `(upstream, backend)` metric labels.
+    #[must_use]
+    pub fn with_breaker_and_labels(
+        breaker_cfg: &CircuitBreakerConfig,
+        upstream: Arc<str>,
+        backend: Arc<str>,
+    ) -> Self {
+        Self {
+            inflight: AtomicUsize::new(0),
+            health: AtomicU8::new(HealthStatus::Unknown as u8),
+            breaker: Arc::new(CircuitBreaker::with_labels(
+                breaker_cfg,
+                Arc::clone(&upstream),
+                Arc::clone(&backend),
+            )),
+            labels: Some((upstream, backend)),
         }
     }
 
@@ -109,6 +130,36 @@ impl Backend {
         Self::from_config_with_breaker(cfg, &CircuitBreakerConfig::default(), shared)
     }
 
+    /// Build a [`Backend`] from [`BackendConfig`], [`CircuitBreakerConfig`],
+    /// and optional `(upstream, backend)` metric labels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidBackendUrl`] if `cfg.url` cannot be parsed.
+    pub fn from_config_with_labels(
+        cfg: &BackendConfig,
+        breaker_cfg: &CircuitBreakerConfig,
+        upstream: Option<Arc<str>>,
+        shared: Option<Arc<BackendShared>>,
+    ) -> Result<Self, ClientError> {
+        let target = BackendTarget::parse(&cfg.url)?;
+        let url: Arc<str> = Arc::from(cfg.url.as_str());
+        let shared = shared.unwrap_or_else(|| match upstream {
+            Some(up) => Arc::new(BackendShared::with_breaker_and_labels(
+                breaker_cfg,
+                up,
+                Arc::clone(&url),
+            )),
+            None => Arc::new(BackendShared::with_breaker_config(breaker_cfg)),
+        });
+        Ok(Self {
+            url,
+            target,
+            weight: Weight::new(cfg.effective_weight()),
+            shared,
+        })
+    }
+
     /// Build a [`Backend`] from [`BackendConfig`] and [`CircuitBreakerConfig`],
     /// reusing `shared` if provided.
     ///
@@ -120,14 +171,7 @@ impl Backend {
         breaker_cfg: &CircuitBreakerConfig,
         shared: Option<Arc<BackendShared>>,
     ) -> Result<Self, ClientError> {
-        let target = BackendTarget::parse(&cfg.url)?;
-        Ok(Self {
-            url: Arc::from(cfg.url.as_str()),
-            target,
-            weight: Weight::new(cfg.effective_weight()),
-            shared: shared
-                .unwrap_or_else(|| Arc::new(BackendShared::with_breaker_config(breaker_cfg))),
-        })
+        Self::from_config_with_labels(cfg, breaker_cfg, None, shared)
     }
 
     /// Return the current number of active in-flight requests.

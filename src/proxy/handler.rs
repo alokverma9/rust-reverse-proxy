@@ -13,8 +13,12 @@ use hyper::body::Incoming;
 use tracing::{info, warn};
 
 use crate::config::Config;
+use crate::observability::metrics::{
+    record_http_bytes, record_http_outcome, record_http_request, record_rate_limited,
+    record_upstream_request, record_upstream_retry,
+};
 use crate::observability::request_id::RequestId;
-use crate::policy::CompiledTransforms;
+use crate::policy::{CompiledTransforms, resolve_client_ip};
 use crate::proxy::body::{BodyObserver, ObservedBody};
 use crate::proxy::client::{BoxError, ClientError, ProxyBody};
 use crate::proxy::error::ProxyError;
@@ -75,12 +79,31 @@ impl ProxyHandler {
         let request_id = RequestId::from_headers_or_generate(req.headers());
         let state = self.state.load_full();
         let method = req.method().clone();
+        let client_ip =
+            resolve_client_ip(peer_addr.ip(), req.headers(), &state.trusted_proxies).to_string();
+        let host = extract_request_host(&req).unwrap_or_else(|| "-".to_owned());
+        let bytes_in = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let tls_version = if proto == "https" { "tls" } else { "-" };
 
-        let (resp, path, upstream, outcome, inflight, breaker) =
-            match dispatch_request(req, peer_addr, proto, &request_id, &state).await {
-                Ok((resp, path, upstream, inflight, breaker)) => {
-                    (resp, path, upstream, Outcome::Ok, inflight, breaker)
-                }
+        let dispatch = dispatch_request(req, peer_addr, proto, &request_id, &state).await;
+        let (resp, path, route, upstream, backend, retries, outcome, inflight, breaker) =
+            match dispatch {
+                Ok(ok) => (
+                    ok.resp,
+                    ok.path,
+                    ok.route,
+                    ok.upstream,
+                    ok.backend,
+                    ok.retries,
+                    Outcome::Ok,
+                    ok.inflight,
+                    ok.breaker,
+                ),
                 Err(fail) => {
                     let outcome = fail.err.outcome();
                     let mut resp = fail
@@ -92,7 +115,17 @@ impl ProxyHandler {
                     {
                         resp.headers_mut().insert(header::RETRY_AFTER, val);
                     }
-                    (resp, fail.path, fail.upstream, outcome, None, None)
+                    (
+                        resp,
+                        fail.path,
+                        fail.route,
+                        fail.upstream,
+                        fail.backend,
+                        fail.retries,
+                        outcome,
+                        None,
+                        None,
+                    )
                 }
             };
 
@@ -100,11 +133,18 @@ impl ProxyHandler {
         let observer = AccessLogObserver {
             enabled: state.access_log,
             request_id,
+            client_ip: sanitize_log_field(&client_ip),
             method,
-            path,
-            status,
+            host: sanitize_log_field(&host),
+            path: sanitize_log_field(&path),
+            route,
             upstream,
+            backend,
+            status,
+            bytes_in,
             outcome,
+            tls_version,
+            retries,
             started_at,
             _inflight: inflight,
             breaker,
@@ -116,18 +156,26 @@ impl ProxyHandler {
 
 struct DispatchFailure {
     err: ProxyError,
+    route: Arc<str>,
     upstream: Arc<str>,
+    backend: Arc<str>,
     path: String,
+    retries: u32,
     retry_after_secs: Option<u64>,
 }
 
-type ForwardSuccess = (
-    Response<ProxyBody>,
-    String,
-    Arc<str>,
-    Option<InflightGuard>,
-    Option<BreakerPermit>,
-);
+type DispatchResult<T> = Result<T, Box<DispatchFailure>>;
+
+struct ForwardSuccess {
+    resp: Response<ProxyBody>,
+    path: String,
+    route: Arc<str>,
+    upstream: Arc<str>,
+    backend: Arc<str>,
+    retries: u32,
+    inflight: Option<InflightGuard>,
+    breaker: Option<BreakerPermit>,
+}
 
 async fn dispatch_request(
     mut req: Request<Incoming>,
@@ -135,7 +183,7 @@ async fn dispatch_request(
     proto: &'static str,
     request_id: &RequestId,
     state: &RuntimeState,
-) -> Result<ForwardSuccess, DispatchFailure> {
+) -> DispatchResult<ForwardSuccess> {
     let prepared = prepare_route(&mut req, peer_addr.ip(), request_id, state)?;
     let upstream_name = Arc::clone(prepared.pool.name());
 
@@ -157,6 +205,7 @@ async fn dispatch_request(
         max_body_bytes: prepared.max_body_bytes,
         can_retry,
         max_attempts,
+        route_name: prepared.route_name,
         upstream_name,
         normalized_path: prepared.normalized_path,
         transforms: prepared.transforms,
@@ -174,6 +223,7 @@ struct ForwardAttemptContext<'a> {
     max_body_bytes: u64,
     can_retry: bool,
     max_attempts: usize,
+    route_name: Arc<str>,
     upstream_name: Arc<str>,
     normalized_path: String,
     transforms: Option<Arc<CompiledTransforms>>,
@@ -222,7 +272,7 @@ fn can_retry_after_error(
 async fn forward_with_retries(
     req: Request<Incoming>,
     ctx: ForwardAttemptContext<'_>,
-) -> Result<ForwardSuccess, DispatchFailure> {
+) -> DispatchResult<ForwardSuccess> {
     let (parts, body) = req.into_parts();
     let body_limit = usize::try_from(ctx.max_body_bytes).unwrap_or(usize::MAX);
     let mut first_body = Some(
@@ -234,75 +284,105 @@ async fn forward_with_retries(
     let total_deadline = ctx.timeouts.total.map(|d| tokio::time::Instant::now() + d);
     let mut tried_indices = Vec::with_capacity(ctx.max_attempts);
     let mut last_err: Option<ClientError> = None;
+    let mut retries: u32 = 0;
 
     for attempt in 0..ctx.max_attempts {
         let selection = match ctx.pool.select(&tried_indices) {
             Ok(selection) => selection,
             Err(select_err) => {
-                return Err(no_more_backends_error(attempt, last_err, select_err, &ctx));
+                return Err(Box::new(no_more_backends_error(
+                    attempt, last_err, select_err, retries, &ctx,
+                )));
             }
         };
         let Some(attempt_req) =
             build_attempt_request(attempt, ctx.max_attempts, &mut parts, &mut first_body)
         else {
-            return Err(DispatchFailure {
+            return Err(Box::new(DispatchFailure {
                 err: ProxyError::Internal,
+                route: ctx.route_name,
                 upstream: ctx.upstream_name,
+                backend: Arc::from("-"),
                 path: ctx.normalized_path,
+                retries,
                 retry_after_secs: None,
-            });
+            }));
         };
 
-        let res = ctx
-            .pool
-            .client()
-            .forward(
-                attempt_req,
-                &selection.backend.target,
-                ctx.peer_ip,
-                ctx.proto,
-                ctx.request_id,
-                ctx.state.preserve_host,
-                ctx.state.add_via,
-                ctx.transforms.as_deref(),
-                &ctx.timeouts,
-                total_deadline,
-            )
-            .await;
-
+        let res = send_attempt(attempt_req, &selection, &ctx, total_deadline).await;
         match res {
-            Ok(resp) => return Ok(complete_attempt_ok(resp, selection, &ctx)),
+            Ok(resp) => return Ok(complete_attempt_ok(resp, selection, retries, &ctx)),
             Err(err) => {
                 let backend_auth = selection.backend.target.authority().to_owned();
+                let backend_url = Arc::clone(&selection.backend.url);
                 selection.breaker.failure();
                 drop(selection.inflight);
                 if can_retry_after_error(&ctx, &err, attempt, total_deadline, &backend_auth) {
+                    record_upstream_retry(&ctx.upstream_name);
+                    retries = retries.saturating_add(1);
                     tried_indices.push(selection.index);
                     last_err = Some(err);
                     continue;
                 }
-                return Err(upstream_failure(
+                return Err(Box::new(upstream_failure(
                     err,
                     ctx.request_id,
+                    ctx.route_name,
                     ctx.upstream_name,
+                    backend_url,
                     &backend_auth,
                     ctx.normalized_path,
-                ));
+                    retries,
+                )));
             }
         }
     }
 
-    Err(no_more_backends_error(
+    Err(Box::new(no_more_backends_error(
         ctx.max_attempts,
         last_err,
         SelectError::NoEligibleBackend,
+        retries,
         &ctx,
-    ))
+    )))
+}
+
+async fn send_attempt(
+    attempt_req: Request<ProxyBody>,
+    selection: &crate::upstream::Selection,
+    ctx: &ForwardAttemptContext<'_>,
+    total_deadline: Option<tokio::time::Instant>,
+) -> Result<Response<ProxyBody>, ClientError> {
+    let attempt_started = Instant::now();
+    let res = ctx
+        .pool
+        .client()
+        .forward(
+            attempt_req,
+            &selection.backend.target,
+            ctx.peer_ip,
+            ctx.proto,
+            ctx.request_id,
+            ctx.state.preserve_host,
+            ctx.state.add_via,
+            ctx.transforms.as_deref(),
+            &ctx.timeouts,
+            total_deadline,
+        )
+        .await;
+    record_upstream_request(
+        &ctx.upstream_name,
+        &selection.backend.url,
+        res.is_ok(),
+        attempt_started.elapsed().as_secs_f64(),
+    );
+    res
 }
 
 fn complete_attempt_ok(
     resp: Response<ProxyBody>,
     selection: crate::upstream::Selection,
+    retries: u32,
     ctx: &ForwardAttemptContext<'_>,
 ) -> ForwardSuccess {
     let breaker = if ctx.pool.is_breaker_failure_status(resp.status().as_u16()) {
@@ -311,41 +391,53 @@ fn complete_attempt_ok(
     } else {
         Some(selection.breaker)
     };
-    (
+    ForwardSuccess {
         resp,
-        ctx.normalized_path.clone(),
-        Arc::clone(&ctx.upstream_name),
-        Some(selection.inflight),
+        path: ctx.normalized_path.clone(),
+        route: Arc::clone(&ctx.route_name),
+        upstream: Arc::clone(&ctx.upstream_name),
+        backend: Arc::clone(&selection.backend.url),
+        retries,
+        inflight: Some(selection.inflight),
         breaker,
-    )
+    }
 }
 
 fn no_more_backends_error(
     attempt: usize,
     last_err: Option<ClientError>,
     select_err: SelectError,
+    retries: u32,
     ctx: &ForwardAttemptContext<'_>,
 ) -> DispatchFailure {
+    let none_backend: Arc<str> = Arc::from("-");
     if attempt > 0
         && let Some(err) = last_err
     {
         return DispatchFailure {
             err: ProxyError::from(err),
+            route: Arc::clone(&ctx.route_name),
             upstream: Arc::clone(&ctx.upstream_name),
+            backend: none_backend,
             path: ctx.normalized_path.clone(),
+            retries,
             retry_after_secs: None,
         };
     }
     if matches!(select_err, SelectError::AllBreakersOpen) {
         return DispatchFailure {
             err: ProxyError::CircuitOpen,
+            route: Arc::clone(&ctx.route_name),
             upstream: Arc::clone(&ctx.upstream_name),
+            backend: none_backend,
             path: ctx.normalized_path.clone(),
+            retries,
             retry_after_secs: Some(ctx.pool.circuit_breaker().open_duration.as_secs().max(1)),
         };
     }
     if ctx.pool.mark_all_unhealthy_logged() {
         warn!(
+            event = "no_healthy_backend",
             request_id = %ctx.request_id,
             upstream = %ctx.upstream_name,
             "all backends in upstream pool are unhealthy; failing closed with 503"
@@ -353,18 +445,25 @@ fn no_more_backends_error(
     }
     DispatchFailure {
         err: ProxyError::NoHealthyUpstream,
+        route: Arc::clone(&ctx.route_name),
         upstream: Arc::clone(&ctx.upstream_name),
+        backend: none_backend,
         path: ctx.normalized_path.clone(),
+        retries,
         retry_after_secs: Some(ctx.pool.health_check().interval.as_secs().max(1)),
     }
 }
 
+#[allow(clippy::too_many_arguments)] // reason: carries request/route/upstream/backend context for structured error and log fields
 fn upstream_failure(
     err: ClientError,
     request_id: &RequestId,
+    route_name: Arc<str>,
     upstream_name: Arc<str>,
+    backend_url: Arc<str>,
     backend_auth: &str,
     normalized_path: String,
+    retries: u32,
 ) -> DispatchFailure {
     let proxy_err = ProxyError::from(err);
     if matches!(
@@ -372,6 +471,7 @@ fn upstream_failure(
         ProxyError::BadGateway(_) | ProxyError::UpstreamTimeout
     ) {
         warn!(
+            event = "upstream_connect_error",
             request_id = %request_id,
             upstream = %upstream_name,
             backend = %backend_auth,
@@ -381,8 +481,11 @@ fn upstream_failure(
     }
     DispatchFailure {
         err: proxy_err,
+        route: route_name,
         upstream: upstream_name,
+        backend: backend_url,
         path: normalized_path,
+        retries,
         retry_after_secs: None,
     }
 }
@@ -391,15 +494,18 @@ fn check_request_limits(
     req: &Request<Incoming>,
     raw_path: &str,
     state: &RuntimeState,
-    none_upstream: &Arc<str>,
-) -> Result<(), DispatchFailure> {
+    none_label: &Arc<str>,
+) -> DispatchResult<()> {
     if req.method() == Method::CONNECT {
-        return Err(DispatchFailure {
+        return Err(Box::new(DispatchFailure {
             err: ProxyError::MethodNotAllowed,
-            upstream: Arc::clone(none_upstream),
+            route: Arc::clone(none_label),
+            upstream: Arc::clone(none_label),
+            backend: Arc::clone(none_label),
             path: raw_path.to_owned(),
+            retries: 0,
             retry_after_secs: None,
-        });
+        }));
     }
 
     let uri_len = req
@@ -407,12 +513,15 @@ fn check_request_limits(
         .path_and_query()
         .map_or(raw_path.len(), |pq| pq.as_str().len());
     if uri_len > state.max_uri_bytes {
-        return Err(DispatchFailure {
+        return Err(Box::new(DispatchFailure {
             err: ProxyError::UriTooLong,
-            upstream: Arc::clone(none_upstream),
+            route: Arc::clone(none_label),
+            upstream: Arc::clone(none_label),
+            backend: Arc::clone(none_label),
             path: raw_path.to_owned(),
+            retries: 0,
             retry_after_secs: None,
-        });
+        }));
     }
 
     let header_bytes: usize = req
@@ -421,18 +530,22 @@ fn check_request_limits(
         .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 4)
         .sum();
     if req.headers().len() > 100 || header_bytes > state.max_header_bytes {
-        return Err(DispatchFailure {
+        return Err(Box::new(DispatchFailure {
             err: ProxyError::RequestHeaderFieldsTooLarge,
-            upstream: Arc::clone(none_upstream),
+            route: Arc::clone(none_label),
+            upstream: Arc::clone(none_label),
+            backend: Arc::clone(none_label),
             path: raw_path.to_owned(),
+            retries: 0,
             retry_after_secs: None,
-        });
+        }));
     }
 
     Ok(())
 }
 
 struct PreparedRoute {
+    route_name: Arc<str>,
     normalized_path: String,
     timeouts: EffectiveTimeouts,
     max_body_bytes: u64,
@@ -440,17 +553,12 @@ struct PreparedRoute {
     transforms: Option<Arc<CompiledTransforms>>,
 }
 
-fn prepare_route(
+fn normalize_and_rewrite_path(
     req: &mut Request<Incoming>,
-    peer_ip: std::net::IpAddr,
     request_id: &RequestId,
-    state: &RuntimeState,
-) -> Result<PreparedRoute, DispatchFailure> {
+    none_label: &Arc<str>,
+) -> DispatchResult<String> {
     let raw_path = req.uri().path().to_owned();
-    let none_upstream: Arc<str> = Arc::from("-");
-
-    check_request_limits(req, &raw_path, state, &none_upstream)?;
-
     let normalized_path = normalize_path(req.uri().path()).map_err(|err| {
         let proxy_err = ProxyError::BadRequest(err.to_string());
         warn!(
@@ -459,33 +567,57 @@ fn prepare_route(
             error = %proxy_err,
             "rejected malformed request path"
         );
-        DispatchFailure {
+        Box::new(DispatchFailure {
             err: proxy_err,
-            upstream: Arc::clone(&none_upstream),
+            route: Arc::clone(none_label),
+            upstream: Arc::clone(none_label),
+            backend: Arc::clone(none_label),
             path: raw_path.clone(),
+            retries: 0,
             retry_after_secs: None,
-        }
+        })
     })?;
 
     if let Err(err) = set_normalized_path(req.uri_mut(), &normalized_path) {
-        return Err(DispatchFailure {
+        return Err(Box::new(DispatchFailure {
             err: ProxyError::BadRequest(err.to_string()),
-            upstream: none_upstream,
+            route: Arc::clone(none_label),
+            upstream: Arc::clone(none_label),
+            backend: Arc::clone(none_label),
             path: normalized_path,
+            retries: 0,
             retry_after_secs: None,
-        });
+        }));
     }
+    Ok(normalized_path)
+}
+
+fn prepare_route(
+    req: &mut Request<Incoming>,
+    peer_ip: std::net::IpAddr,
+    request_id: &RequestId,
+    state: &RuntimeState,
+) -> DispatchResult<PreparedRoute> {
+    let raw_path = req.uri().path().to_owned();
+    let none_label: Arc<str> = Arc::from("-");
+
+    check_request_limits(req, &raw_path, state, &none_label)?;
+    let normalized_path = normalize_and_rewrite_path(req, request_id, &none_label)?;
 
     let host = extract_request_host(req);
     let Some(route) = state.match_route(host.as_deref(), &normalized_path) else {
-        return Err(DispatchFailure {
+        return Err(Box::new(DispatchFailure {
             err: ProxyError::NoRoute,
-            upstream: none_upstream,
+            route: Arc::clone(&none_label),
+            upstream: Arc::clone(&none_label),
+            backend: none_label,
             path: normalized_path,
+            retries: 0,
             retry_after_secs: None,
-        });
+        }));
     };
 
+    let route_name = Arc::clone(&route.name);
     let Some(pool) = state.pool(&route.upstream) else {
         warn!(
             request_id = %request_id,
@@ -493,12 +625,15 @@ fn prepare_route(
             upstream = %route.upstream,
             "matched route references missing upstream pool"
         );
-        return Err(DispatchFailure {
+        return Err(Box::new(DispatchFailure {
             err: ProxyError::Internal,
+            route: route_name,
             upstream: Arc::clone(&route.upstream),
+            backend: none_label,
             path: normalized_path,
+            retries: 0,
             retry_after_secs: None,
-        });
+        }));
     };
 
     let max_body_bytes = route
@@ -511,12 +646,15 @@ fn prepare_route(
         .and_then(|s| s.parse::<u64>().ok())
         && content_length > max_body_bytes
     {
-        return Err(DispatchFailure {
+        return Err(Box::new(DispatchFailure {
             err: ProxyError::PayloadTooLarge,
+            route: route_name,
             upstream: Arc::clone(&route.upstream),
+            backend: none_label,
             path: normalized_path,
+            retries: 0,
             retry_after_secs: None,
-        });
+        }));
     }
 
     let timeouts =
@@ -524,8 +662,17 @@ fn prepare_route(
     let transforms =
         apply_route_policies(req, peer_ip, request_id, state, route, &normalized_path)?;
 
+    let log_path = if state.log_query
+        && let Some(q) = req.uri().query()
+    {
+        format!("{normalized_path}?{q}")
+    } else {
+        normalized_path
+    };
+
     Ok(PreparedRoute {
-        normalized_path,
+        route_name,
+        normalized_path: log_path,
         timeouts,
         max_body_bytes,
         pool: Arc::clone(pool),
@@ -540,7 +687,9 @@ fn apply_route_policies(
     state: &RuntimeState,
     route: &crate::routing::CompiledRoute,
     normalized_path: &str,
-) -> Result<Option<Arc<CompiledTransforms>>, DispatchFailure> {
+) -> DispatchResult<Option<Arc<CompiledTransforms>>> {
+    let route_name = Arc::clone(&route.name);
+    let none_backend: Arc<str> = Arc::from("-");
     // Policy chain ordering: auth -> rate_limit -> transform
     if let Some(auth_store) = state.auth_store(&route.name)
         && auth_store.authenticate(req.headers()).is_none()
@@ -550,23 +699,30 @@ fn apply_route_policies(
             route = %route.name,
             "request failed API-key authentication"
         );
-        return Err(DispatchFailure {
+        return Err(Box::new(DispatchFailure {
             err: ProxyError::Unauthorized,
+            route: route_name,
             upstream: Arc::clone(&route.upstream),
+            backend: none_backend,
             path: normalized_path.to_owned(),
+            retries: 0,
             retry_after_secs: None,
-        });
+        }));
     }
 
     if let Some(limiter) = state.rate_limiter(&route.name)
         && let Err(exceeded) = limiter.check(peer_ip, req.headers(), &state.trusted_proxies)
     {
-        return Err(DispatchFailure {
+        record_rate_limited(&route.name);
+        return Err(Box::new(DispatchFailure {
             err: ProxyError::RateLimited,
+            route: route_name,
             upstream: Arc::clone(&route.upstream),
+            backend: none_backend,
             path: normalized_path.to_owned(),
+            retries: 0,
             retry_after_secs: Some(exceeded.retry_after_secs),
-        });
+        }));
     }
 
     let transforms = state.transforms(&route.name).map(Arc::clone);
@@ -574,12 +730,15 @@ fn apply_route_policies(
         && let Some(rewritten_path) = tx.rewrite_path(normalized_path)
         && let Err(err) = set_normalized_path(req.uri_mut(), &rewritten_path)
     {
-        return Err(DispatchFailure {
+        return Err(Box::new(DispatchFailure {
             err: ProxyError::BadRequest(err.to_string()),
+            route: route_name,
             upstream: Arc::clone(&route.upstream),
+            backend: none_backend,
             path: normalized_path.to_owned(),
+            retries: 0,
             retry_after_secs: None,
-        });
+        }));
     }
 
     Ok(transforms)
@@ -596,20 +755,63 @@ fn set_normalized_path(uri: &mut Uri, normalized_path: &str) -> Result<(), http:
     Ok(())
 }
 
+/// Maximum byte length for any individual string field in an access log entry.
+pub const MAX_LOG_FIELD_BYTES: usize = 2048;
+
+/// Escape control characters (e.g. `\r`, `\n`, `\t`, NUL) and truncate at
+/// [`MAX_LOG_FIELD_BYTES`] on a valid UTF-8 boundary to prevent log injection.
+#[must_use]
+pub fn sanitize_log_field(input: &str) -> String {
+    let mut out = String::with_capacity(input.len().min(MAX_LOG_FIELD_BYTES));
+    for ch in input.chars() {
+        if ch.is_control() {
+            for escaped in ch.escape_default() {
+                if out.len() + escaped.len_utf8() > MAX_LOG_FIELD_BYTES {
+                    return out;
+                }
+                out.push(escaped);
+            }
+        } else {
+            if out.len() + ch.len_utf8() > MAX_LOG_FIELD_BYTES {
+                return out;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Emits a structured access log event when the response body completes,
 /// errors, or is cancelled, and releases any held [`InflightGuard`].
 #[derive(Debug)]
 pub struct AccessLogObserver {
     enabled: bool,
     request_id: RequestId,
+    client_ip: String,
     method: Method,
+    host: String,
     path: String,
-    status: u16,
+    route: Arc<str>,
     upstream: Arc<str>,
+    backend: Arc<str>,
+    status: u16,
+    bytes_in: u64,
     outcome: Outcome,
+    tls_version: &'static str,
+    retries: u32,
     started_at: Instant,
     _inflight: Option<InflightGuard>,
     breaker: Option<BreakerPermit>,
+}
+
+impl AccessLogObserver {
+    fn record_metrics(&self, status: u16, outcome: Outcome, bytes_out: u64) -> f64 {
+        let elapsed = self.started_at.elapsed().as_secs_f64();
+        record_http_request(&self.route, &self.method, status, elapsed);
+        record_http_outcome(&self.route, outcome);
+        record_http_bytes(&self.route, self.bytes_in, bytes_out);
+        elapsed * 1000.0
+    }
 }
 
 impl BodyObserver for AccessLogObserver {
@@ -617,19 +819,27 @@ impl BodyObserver for AccessLogObserver {
         if let Some(breaker) = self.breaker.take() {
             breaker.success();
         }
+        let duration_ms = self.record_metrics(self.status, self.outcome, bytes_sent);
         if !self.enabled {
             return;
         }
-        let duration_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
         info!(
+            target: "access",
             request_id = %self.request_id,
+            client_ip = %self.client_ip,
             method = %self.method,
+            host = %self.host,
             path = %self.path,
-            status = self.status,
+            route = %self.route,
             upstream = %self.upstream,
-            outcome = %self.outcome,
-            bytes_sent,
+            backend = %self.backend,
+            status = self.status,
+            bytes_in = self.bytes_in,
+            bytes_out = bytes_sent,
             duration_ms,
+            outcome = %self.outcome,
+            tls_version = self.tls_version,
+            retries = self.retries,
             "request completed"
         );
     }
@@ -638,26 +848,34 @@ impl BodyObserver for AccessLogObserver {
         if let Some(breaker) = self.breaker.take() {
             breaker.failure();
         }
-        if !self.enabled {
-            return;
-        }
-        let duration_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
         let err_msg = error.to_string();
         let outcome = if err_msg.contains("timeout") {
             Outcome::Timeout
         } else {
             Outcome::ProtocolError
         };
+        let duration_ms = self.record_metrics(self.status, outcome, bytes_sent);
+        if !self.enabled {
+            return;
+        }
         warn!(
+            target: "access",
             request_id = %self.request_id,
+            client_ip = %self.client_ip,
             method = %self.method,
+            host = %self.host,
             path = %self.path,
-            status = self.status,
+            route = %self.route,
             upstream = %self.upstream,
-            outcome = %outcome,
-            bytes_sent,
+            backend = %self.backend,
+            status = self.status,
+            bytes_in = self.bytes_in,
+            bytes_out = bytes_sent,
             duration_ms,
-            error = %error,
+            outcome = %outcome,
+            tls_version = self.tls_version,
+            retries = self.retries,
+            error = %sanitize_log_field(&err_msg),
             "request stream failed"
         );
     }
@@ -666,20 +884,27 @@ impl BodyObserver for AccessLogObserver {
         if let Some(breaker) = self.breaker.take() {
             breaker.failure();
         }
+        let duration_ms = self.record_metrics(0, Outcome::ClientAbort, bytes_sent);
         if !self.enabled {
             return;
         }
-        let duration_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
         info!(
+            target: "access",
             request_id = %self.request_id,
+            client_ip = %self.client_ip,
             method = %self.method,
+            host = %self.host,
             path = %self.path,
-            status = self.status,
+            route = %self.route,
             upstream = %self.upstream,
-            outcome = %Outcome::ClientAbort,
-            bytes_sent,
+            backend = %self.backend,
+            status = 0_u16,
+            bytes_in = self.bytes_in,
+            bytes_out = bytes_sent,
             duration_ms,
-            cancelled = true,
+            outcome = %Outcome::ClientAbort,
+            tls_version = self.tls_version,
+            retries = self.retries,
             "request cancelled"
         );
     }

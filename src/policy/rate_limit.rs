@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::config::model::RateLimitConfig;
+use crate::observability::metrics::set_rate_limiter_tracked_keys;
 use crate::policy::client_ip::{normalize_rate_limit_ip, resolve_client_ip};
 use crate::upstream::SharedState;
 
@@ -223,8 +224,9 @@ pub fn spawn_rate_limit_gc(
                 () = cancel.cancelled() => break,
                 _ = ticker.tick() => {
                     let snapshot = state.load();
-                    for rl in snapshot.rate_limiters() {
+                    for (route, rl) in snapshot.rate_limiters_with_routes() {
                         rl.gc_tick();
+                        set_rate_limiter_tracked_keys(route, rl.tracked_keys());
                     }
                 }
             }

@@ -11,6 +11,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::config::model::CircuitBreakerConfig;
+use crate::observability::metrics::{record_circuit_breaker_transition, set_circuit_breaker_state};
 
 /// Current state of a [`CircuitBreaker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,6 +51,7 @@ pub struct CircuitBreaker {
     open_duration: Duration,
     success_threshold: u32,
     half_open_max_probes: u32,
+    labels: Option<(Arc<str>, Arc<str>)>,
     inner: Mutex<BreakerInner>,
 }
 
@@ -63,11 +65,23 @@ impl CircuitBreaker {
     /// Construct a [`CircuitBreaker`] from [`CircuitBreakerConfig`].
     #[must_use]
     pub fn new(cfg: &CircuitBreakerConfig) -> Self {
+        Self::build(cfg, None)
+    }
+
+    /// Construct a [`CircuitBreaker`] with static `(upstream, backend)` metric labels.
+    #[must_use]
+    pub fn with_labels(cfg: &CircuitBreakerConfig, upstream: Arc<str>, backend: Arc<str>) -> Self {
+        set_circuit_breaker_state(&upstream, &backend, BreakerState::Closed);
+        Self::build(cfg, Some((upstream, backend)))
+    }
+
+    fn build(cfg: &CircuitBreakerConfig, labels: Option<(Arc<str>, Arc<str>)>) -> Self {
         Self {
             failure_threshold: cfg.failure_threshold.max(1),
             open_duration: cfg.open_duration,
             success_threshold: cfg.success_threshold.max(1),
             half_open_max_probes: cfg.half_open_max_probes.max(1),
+            labels,
             inner: Mutex::new(BreakerInner {
                 state: BreakerState::Closed,
                 consecutive_failures: 0,
@@ -76,6 +90,13 @@ impl CircuitBreaker {
                 half_open_in_flight: 0,
                 generation: 0,
             }),
+        }
+    }
+
+    fn emit_transition(&self, to: BreakerState) {
+        if let Some((ref upstream, ref backend)) = self.labels {
+            set_circuit_breaker_state(upstream, backend, to);
+            record_circuit_breaker_transition(upstream, backend, to);
         }
     }
 
@@ -138,6 +159,7 @@ impl CircuitBreaker {
             inner.opened_at = None;
             inner.half_open_in_flight = 0;
             inner.generation = inner.generation.wrapping_add(1);
+            self.emit_transition(BreakerState::HalfOpen);
         }
 
         match inner.state {
@@ -174,6 +196,7 @@ impl CircuitBreaker {
                     inner.opened_at = None;
                     inner.half_open_in_flight = 0;
                     inner.generation = inner.generation.wrapping_add(1);
+                    self.emit_transition(BreakerState::Closed);
                 }
             }
             BreakerState::Open => {}
@@ -196,6 +219,7 @@ impl CircuitBreaker {
                     inner.opened_at = Some(now);
                     inner.half_open_in_flight = 0;
                     inner.generation = inner.generation.wrapping_add(1);
+                    self.emit_transition(BreakerState::Open);
                 }
             }
             BreakerState::HalfOpen => {
@@ -205,6 +229,7 @@ impl CircuitBreaker {
                 inner.opened_at = Some(now);
                 inner.half_open_in_flight = 0;
                 inner.generation = inner.generation.wrapping_add(1);
+                self.emit_transition(BreakerState::Open);
             }
             BreakerState::Open => {}
         }

@@ -35,6 +35,16 @@ impl Balancer {
         }
     }
 
+    /// Return the static algorithm name for this balancer.
+    #[must_use]
+    pub const fn algorithm_name(&self) -> &'static str {
+        match self {
+            Self::RoundRobin(_) => "round_robin",
+            Self::LeastConn(_) => "least_connections",
+            Self::Weighted(_) => "weighted_round_robin",
+        }
+    }
+
     /// Pick one index from `eligible` (indexes into `backends`).
     ///
     /// Never panics; returns `None` if `eligible` is empty.

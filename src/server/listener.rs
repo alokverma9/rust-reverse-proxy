@@ -13,6 +13,11 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 
+use crate::observability::metrics::{
+    ListenerKind, record_connection_accepted, record_connection_closed,
+    record_connection_rejected_limit,
+};
+
 const LISTEN_BACKLOG: i32 = 1024;
 const KEEPALIVE_TIME: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -73,7 +78,7 @@ pub fn bind_tcp_listener(addr: SocketAddr) -> Result<TcpListener, ServerError> {
     TcpListener::from_std(std_listener).map_err(|source| ServerError::Bind { addr, source })
 }
 
-/// Run the accept loop until `cancel` is triggered.
+/// Run the accept loop for a plain HTTP listener until `cancel` is triggered.
 ///
 /// A connection permit from `semaphore` is acquired **before** calling
 /// `listener.accept()`, bounding both accepted sockets and spawned connection
@@ -88,15 +93,55 @@ pub async fn run_accept_loop<H, Fut>(
     H: Fn(TcpStream, SocketAddr) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    run_accept_loop_with_kind(
+        listener,
+        ListenerKind::Http,
+        max_connections,
+        tracker,
+        cancel,
+        handler,
+    )
+    .await;
+}
+
+struct ActiveConnectionGuard {
+    kind: ListenerKind,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        record_connection_closed(self.kind);
+    }
+}
+
+/// Run the accept loop for a specific [`ListenerKind`] until `cancel` is triggered.
+pub async fn run_accept_loop_with_kind<H, Fut>(
+    listener: TcpListener,
+    kind: ListenerKind,
+    max_connections: u32,
+    tracker: TaskTracker,
+    cancel: CancellationToken,
+    handler: H,
+) where
+    H: Fn(TcpStream, SocketAddr) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let semaphore = Arc::new(Semaphore::new(max_connections.max(1) as usize));
     let handler = Arc::new(handler);
 
     if let Ok(local_addr) = listener.local_addr() {
-        info!(listen = %local_addr, max_connections, "listening for data-plane connections");
+        info!(
+            event = "listener_bound",
+            listener = kind.as_str(),
+            addr = %local_addr,
+            max_connections,
+            "listening"
+        );
     }
 
     loop {
-        let Some(permit) = acquire_permit(&semaphore, &cancel).await else {
+        let Some(permit) = acquire_permit(&semaphore, kind, &cancel).await else {
             break;
         };
 
@@ -111,9 +156,13 @@ pub async fn run_accept_loop<H, Fut>(
                 if let Err(err) = stream.set_nodelay(true) {
                     debug!(peer = %peer_addr, error = %err, "failed to set TCP_NODELAY on accepted stream");
                 }
+                record_connection_accepted(kind);
                 let handler = Arc::clone(&handler);
                 tracker.spawn(async move {
-                    let _permit = permit;
+                    let _guard = ActiveConnectionGuard {
+                        kind,
+                        _permit: permit,
+                    };
                     handler(stream, peer_addr).await;
                 });
             }
@@ -136,8 +185,13 @@ pub async fn run_accept_loop<H, Fut>(
 
 async fn acquire_permit(
     semaphore: &Arc<Semaphore>,
+    kind: ListenerKind,
     cancel: &CancellationToken,
 ) -> Option<OwnedSemaphorePermit> {
+    if let Ok(permit) = Arc::clone(semaphore).try_acquire_owned() {
+        return Some(permit);
+    }
+    record_connection_rejected_limit(kind);
     tokio::select! {
         biased;
         () = cancel.cancelled() => None,

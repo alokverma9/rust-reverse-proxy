@@ -18,6 +18,7 @@ pub type SharedState = Arc<ArcSwap<RuntimeState>>;
 
 /// Immutable snapshot of compiled routing and upstream pools for a single config generation.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // reason: independent boolean config flags from ServerConfig/LoggingConfig
 pub struct RuntimeState {
     router: Router,
     upstreams: HashMap<Arc<str>, Arc<Pool>>,
@@ -30,6 +31,8 @@ pub struct RuntimeState {
     pub add_via: bool,
     /// Emit structured access log events.
     pub access_log: bool,
+    /// Include query strings in structured access logs.
+    pub log_query: bool,
     /// Global default timeouts.
     pub default_timeouts: TimeoutDefaults,
     /// Maximum request URI length in bytes before returning `414`.
@@ -87,6 +90,7 @@ impl RuntimeState {
             preserve_host: cfg.server.preserve_host,
             add_via: cfg.server.add_via,
             access_log: cfg.logging.access_log,
+            log_query: cfg.logging.log_query,
             default_timeouts: cfg.defaults.timeouts.clone(),
             max_uri_bytes: cfg.server.max_uri_bytes,
             max_header_bytes: cfg.server.max_header_bytes,
@@ -118,9 +122,11 @@ impl RuntimeState {
         self.rate_limiters.get(route_name)
     }
 
-    /// Iterate over all active [`RouteRateLimiter`] instances.
-    pub fn rate_limiters(&self) -> impl Iterator<Item = &Arc<RouteRateLimiter>> {
-        self.rate_limiters.values()
+    /// Iterate over all active `(route_name, RouteRateLimiter)` pairs.
+    pub fn rate_limiters_with_routes(
+        &self,
+    ) -> impl Iterator<Item = (&Arc<str>, &Arc<RouteRateLimiter>)> {
+        self.rate_limiters.iter()
     }
 
     /// Look up the [`ApiKeyStore`] for a route by name, if configured.

@@ -68,10 +68,12 @@ impl Pool {
         let mut backends = Vec::with_capacity(cfg.backends.len());
         let mut weights = Vec::with_capacity(cfg.backends.len());
 
+        let upstream_name: Arc<str> = Arc::from(cfg.name.as_str());
         for b_cfg in &cfg.backends {
-            let backend = Arc::new(Backend::from_config_with_breaker(
+            let backend = Arc::new(Backend::from_config_with_labels(
                 b_cfg,
                 &cfg.circuit_breaker,
+                Some(Arc::clone(&upstream_name)),
                 None,
             )?);
             weights.push(backend.weight);
@@ -83,7 +85,7 @@ impl Pool {
         let client = UpstreamClient::new(&cfg.pool, cfg.tls.as_ref(), connect_timeout)?;
 
         Ok(Self {
-            name: Arc::from(cfg.name.as_str()),
+            name: upstream_name,
             backends,
             balancer,
             client,
@@ -244,6 +246,23 @@ impl Pool {
     /// Reset the all-unhealthy log deduplication flag when a backend recovers.
     pub fn clear_all_unhealthy_logged(&self) {
         self.all_unhealthy_logged.store(false, Ordering::Release);
+    }
+
+    /// Return `true` if at least one backend in this pool is currently healthy
+    /// and has an available circuit breaker.
+    #[must_use]
+    pub fn has_eligible_backend(&self) -> bool {
+        let start_healthy = self.health_check.start_healthy;
+        let now = tokio::time::Instant::now();
+        self.backends
+            .iter()
+            .any(|b| b.is_healthy(start_healthy) && b.breaker().is_available(now))
+    }
+
+    /// Return the static load-balancing algorithm name for this pool.
+    #[must_use]
+    pub const fn algorithm_name(&self) -> &'static str {
+        self.balancer.algorithm_name()
     }
 
     /// Returns the pool's optional upstream TLS configuration.
