@@ -10,6 +10,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::config::Config;
 use crate::health::spawn_health_checkers;
+use crate::policy::{DEFAULT_RATE_LIMIT_GC_INTERVAL, spawn_rate_limit_gc};
 use crate::proxy::client::ClientError;
 use crate::proxy::handler::ProxyHandler;
 use crate::server::http::{build_http_builder, serve_connection};
@@ -60,6 +61,12 @@ pub fn start_proxy(cfg: &Config, cancel: &CancellationToken) -> Result<RunningPr
         let state = handler.state().load();
         spawn_health_checkers(state.pools(), &tracker, cancel);
     }
+    spawn_rate_limit_gc(
+        Arc::clone(handler.state()),
+        &tracker,
+        cancel,
+        DEFAULT_RATE_LIMIT_GC_INTERVAL,
+    );
 
     let loop_tracker = tracker.clone();
     let loop_cancel = cancel.clone();

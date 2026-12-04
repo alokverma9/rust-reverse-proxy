@@ -8,6 +8,7 @@ use ipnet::IpNet;
 
 use crate::config::Config;
 use crate::config::model::TimeoutDefaults;
+use crate::policy::RouteRateLimiter;
 use crate::proxy::client::ClientError;
 use crate::routing::{CompiledRoute, Router};
 use crate::upstream::pool::Pool;
@@ -20,6 +21,7 @@ pub type SharedState = Arc<ArcSwap<RuntimeState>>;
 pub struct RuntimeState {
     router: Router,
     upstreams: HashMap<Arc<str>, Arc<Pool>>,
+    rate_limiters: HashMap<Arc<str>, Arc<RouteRateLimiter>>,
     /// Forward the inbound `Host` header instead of rewriting to the backend authority.
     pub preserve_host: bool,
     /// Append a `Via` header on forwarded requests and responses.
@@ -53,9 +55,20 @@ impl RuntimeState {
             upstreams.insert(Arc::clone(pool.name()), pool);
         }
 
+        let mut rate_limiters = HashMap::new();
+        for r_cfg in &cfg.routes {
+            if let Some(rl_cfg) = &r_cfg.rate_limit {
+                rate_limiters.insert(
+                    Arc::from(r_cfg.name.as_str()),
+                    Arc::new(RouteRateLimiter::from_config(rl_cfg)),
+                );
+            }
+        }
+
         Ok(Self {
             router,
             upstreams,
+            rate_limiters,
             preserve_host: cfg.server.preserve_host,
             add_via: cfg.server.add_via,
             access_log: cfg.logging.access_log,
@@ -82,6 +95,17 @@ impl RuntimeState {
     /// Iterate over all configured upstream [`Pool`]s.
     pub fn pools(&self) -> impl Iterator<Item = &Arc<Pool>> {
         self.upstreams.values()
+    }
+
+    /// Look up the [`RouteRateLimiter`] for a route by name, if configured.
+    #[must_use]
+    pub fn rate_limiter(&self, route_name: &str) -> Option<&Arc<RouteRateLimiter>> {
+        self.rate_limiters.get(route_name)
+    }
+
+    /// Iterate over all active [`RouteRateLimiter`] instances.
+    pub fn rate_limiters(&self) -> impl Iterator<Item = &Arc<RouteRateLimiter>> {
+        self.rate_limiters.values()
     }
 }
 
