@@ -127,12 +127,25 @@ Status: Accepted · Phase 9
 
 | # | Question | Resolve in | Notes |
 |---|---|---|---|
-| V-1 | Exact `hyper` h2 builder knobs for reset-stream limits (names/availability in the pinned version) | P8/P11 | Read docs.rs for pinned `hyper`/`h2` |
-| V-2 | Cargo `min-publish-age` syntax/behavior in Rust 1.100; adopt or not | P0/P11 | Record ADR |
+| V-1 | Exact `hyper` h2 builder knobs for reset-stream limits (names/availability in the pinned version) | P8/P11 | **Resolved (P11):** `hyper-util 0.1.21` `Http2Builder` exposes `max_pending_accept_reset_streams` (set to `20`), `max_local_error_reset_streams` (set to `256`), `keep_alive_interval`, and `keep_alive_timeout` |
+| V-2 | Cargo `min-publish-age` syntax/behavior in Rust 1.100; adopt or not | P0/P11 | **Resolved (P11):** Cargo 1.100.0 stabilizes `registry.global-min-publish-age = "7 days"` — see ADR-0018 |
 | V-3 | `metrics-exporter-prometheus` feature flags to drop its built-in HTTP listener | P9 | `default-features = false` and confirm render API |
 | V-4 | glibc vs musl, allocator choice | P12 | Only with benchmark evidence |
 | V-5 | `tower-http` 0.7 module/feature names used by admin plane | P9 | |
 | V-6 | Project/crate name availability | P0 | crates.io + GitHub |
 
 ## Proposed (agent-added) decisions
-_(append here)_
+
+## ADR-0018 — Supply-chain dependency cooldown (`min-publish-age`) and advisory policy
+Status: Accepted · 2026-12-06 · Phase 11
+**Context:** Rust 1.100.0 stabilizes Cargo's dependency cooldown setting (`registry.global-min-publish-age`) to prevent `cargo update` from resolving newly published, potentially compromised crate releases. Meanwhile `cargo audit` flags `RUSTSEC-2026-0542` (`humantime 2.4.0` unmaintained, pulled in by `humantime-serde 1.1.1`) with no upstream fix available.
+**Decision:** Adopt a 7-day publish-age cooldown (`CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE="7 days"` / `registry.global-min-publish-age = "7 days"`) when running `cargo update` or evaluating Dependabot bumps, keep `Cargo.lock` committed with `--locked` in CI, and retain `humantime-serde 1.1.1` (monitoring for a maintained replacement) since `RUSTSEC-2026-0542` is an unmaintained notice rather than a security vulnerability.
+**Alternatives:** Hand-rolling custom `humantime` deserializers immediately (unnecessary churn against `TECH_STACK.md`); omitting cooldown (exposes updates to zero-day crate hijacks).
+**Consequences:** Routine dependency refreshes lag crates.io by 7 days unless explicitly overridden via `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow` for an urgent security patch.
+
+## ADR-0019 — HTTP/1.1 `Content-Length` + `Transfer-Encoding` handling via `hyper`
+Status: Accepted · 2026-12-06 · Phase 11
+**Context:** `SECURITY.md` §7 (`T-SM-01`) originally specified returning `400` with 0 backend hits for `Content-Length` + `Transfer-Encoding: chunked`, while §4 specifies never hand-building HTTP/1 framing. Inspection of `hyper 1.13.0` (`proto/h1/role.rs`) and integration testing showed `hyper` implements RFC 9112 §6.3 by stripping `Content-Length`, decoding strictly as chunked, and forcing `Connection: close` (`keep_alive = false`), with no builder knob to emit `400` instead.
+**Decision:** Rely on `hyper`'s RFC 9112 §6.3 parser + `strip_hop_by_hop` + `Connection: close` enforcement rather than adding a custom raw-TCP HTTP/1 framing pre-parser; verify in `tests/security_smuggling.rs` that `Connection: close` is forced, a second pipelined/smuggled request is never served, and both `Content-Length` and `Transfer-Encoding` never appear together upstream.
+**Alternatives:** Wrapping inbound `TcpStream` in a custom `httparse` pre-filter (duplicates HTTP/1 framing logic and risks parser-differential bugs).
+**Consequences:** Single `CL + TE` requests receive the normal backend response on a closed connection instead of `400`, with smuggling prevented by `hyper` and verified by `T-SM-01`.

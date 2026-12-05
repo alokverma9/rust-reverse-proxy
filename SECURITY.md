@@ -10,7 +10,7 @@
 ## Reporting a vulnerability
 
 Please **do not open a public issue** for security problems.
-Use GitHub's **"Report a vulnerability"** (private advisory) on this repository, or email `<SECURITY_CONTACT>`.
+Use GitHub's **"Report a vulnerability"** (private advisory) on this repository.
 Include: affected version/commit, configuration (redact secrets), reproduction steps or proof of concept, and impact.
 
 **What to expect:** acknowledgement within 3 business days; a status update within 10 business days; coordinated disclosure once a fix is released. This is a volunteer project — there is no bug bounty.
