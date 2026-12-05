@@ -22,6 +22,9 @@ use tracing::{debug, warn};
 use crate::config::model::ServerConfig;
 use crate::observability::metrics::{TlsVersionLabel, record_tls_handshake};
 
+const DEFAULT_H2_MAX_PENDING_RESET_STREAMS: usize = 20;
+const DEFAULT_H2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 256;
+
 /// Build a configured `hyper_util` HTTP/1.1 + HTTP/2 connection builder
 /// from [`ServerConfig`].
 #[must_use]
@@ -32,17 +35,26 @@ pub fn build_http_builder(cfg: &ServerConfig) -> auto::Builder<TokioExecutor> {
         .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(cfg.header_read_timeout)
+        // Allow up to 101 headers through hyper so `ProxyHandler` can return a
+        // structured JSON `431` response at > 100 while bounding parser work.
+        .max_headers(101)
         // hyper panics if `max_buf_size` is below its internal 8 KiB minimum;
         // `ProxyHandler` enforces smaller `max_header_bytes` limits explicitly.
         .max_buf_size(cfg.max_header_bytes.max(8 * 1024))
         .keep_alive(true);
 
     let max_header_list_size = u32::try_from(cfg.http2.max_header_list_size).unwrap_or(u32::MAX);
+    let h2_keep_alive_interval =
+        (cfg.keep_alive_timeout / 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
     builder
         .http2()
         .timer(TokioTimer::new())
         .max_concurrent_streams(cfg.http2.max_concurrent_streams)
-        .max_header_list_size(max_header_list_size);
+        .max_header_list_size(max_header_list_size)
+        .max_pending_accept_reset_streams(DEFAULT_H2_MAX_PENDING_RESET_STREAMS)
+        .max_local_error_reset_streams(DEFAULT_H2_MAX_LOCAL_ERROR_RESET_STREAMS)
+        .keep_alive_interval(Some(h2_keep_alive_interval))
+        .keep_alive_timeout(cfg.keep_alive_timeout);
 
     builder
 }
