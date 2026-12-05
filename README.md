@@ -7,8 +7,17 @@ A production-grade reverse proxy and API gateway written in Rust.
 ## Current verified capabilities
 
 - Forwards HTTP/1.1 requests with streaming bodies
+- Round-robin and least-connections load balancing
+- Host and path-prefix routing
+- Connect / response-header / idle timeouts
 - Active health checks with automatic failover
 - Per-backend circuit breaker
+- Per-route rate limiting
+- API-key authentication
+- Header / path transformations
+- TLS termination (rustls), HTTP/2 via ALPN
+- HTTPS upstream with certificate verification
+- Prometheus metrics + structured JSON logs
 
 ## Quick start
 
