@@ -14,7 +14,7 @@ pub enum PathError {
     #[error("path contains a NUL byte")]
     NullByte,
 
-    /// Path contains an ASCII control character.
+    /// Path contains an ASCII or Unicode control character.
     #[error("path contains a control character")]
     ControlChar,
 
@@ -115,7 +115,11 @@ fn decode_unreserved(raw: &str) -> Result<String, PathError> {
     }
 
     // Input was valid UTF-8 and we only transformed ASCII bytes (< 0x80).
-    String::from_utf8(out).map_err(|_| PathError::InvalidPercentEncoding)
+    let decoded = String::from_utf8(out).map_err(|_| PathError::InvalidPercentEncoding)?;
+    if decoded.chars().any(char::is_control) {
+        return Err(PathError::ControlChar);
+    }
+    Ok(decoded)
 }
 
 const fn is_unreserved(b: u8) -> bool {
@@ -164,6 +168,10 @@ mod tests {
         assert_eq!(normalize_path("/api/%2E%2E"), Err(PathError::PathTraversal));
         assert_eq!(normalize_path("/api\0"), Err(PathError::NullByte));
         assert_eq!(normalize_path("/api%00"), Err(PathError::NullByte));
+        assert_eq!(
+            normalize_path("//\u{0096}admin"),
+            Err(PathError::ControlChar)
+        );
         assert_eq!(
             normalize_path("/api%ZZ"),
             Err(PathError::InvalidPercentEncoding)
