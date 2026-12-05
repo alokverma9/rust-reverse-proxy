@@ -1,0 +1,4 @@
+Host: api.example.com
+Connection: x-forwarded-for, x-custom
+x-custom: drop
+x-forwarded-for: 198.51.100.2

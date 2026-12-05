@@ -1,0 +1,36 @@
+[package]
+name = "ferrogate-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+ferrogate = { path = ".." }
+http = "1.6.0"
+libfuzzer-sys = "0.4.13"
+
+[[bin]]
+name = "config_parse"
+path = "fuzz_targets/config_parse.rs"
+doc = false
+
+[[bin]]
+name = "header_sanitize"
+path = "fuzz_targets/header_sanitize.rs"
+doc = false
+
+[[bin]]
+name = "path_normalize"
+path = "fuzz_targets/path_normalize.rs"
+doc = false
+
+[[bin]]
+name = "route_match"
+path = "fuzz_targets/route_match.rs"
+doc = false
