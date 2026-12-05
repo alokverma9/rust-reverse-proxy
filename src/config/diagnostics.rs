@@ -135,6 +135,24 @@ fn render_snippet(
     out
 }
 
+/// Resolve a logical diagnostic path (e.g. `upstreams[0].name`) to `(line, column)`
+/// (1-indexed) within `source_text`, if locatable.
+#[must_use]
+pub fn resolve_diagnostic_location(
+    source_text: &str,
+    logical_path: &str,
+) -> Option<(usize, usize)> {
+    let span = locate_path_span(source_text, logical_path)?;
+    resolve_span_location(source_text, span)
+}
+
+/// Resolve a byte `span` in `source_text` to `(line, column)` (1-indexed).
+#[must_use]
+pub fn resolve_span_location(source_text: &str, span: Range<usize>) -> Option<(usize, usize)> {
+    let (line, col, _, _) = resolve_line_col(source_text, span)?;
+    Some((line, col))
+}
+
 fn resolve_line_col(source: &str, range: Range<usize>) -> Option<(usize, usize, &str, usize)> {
     let start = range.start.min(source.len());
     let end = range.end.min(source.len()).max(start);

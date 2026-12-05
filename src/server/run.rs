@@ -25,6 +25,7 @@ use crate::server::http::{
     build_http_builder, serve_connection_watched, serve_tls_connection_watched,
 };
 use crate::server::listener::{ServerError, bind_tcp_listener, run_accept_loop_managed};
+use crate::server::reload::ConfigReloader;
 use crate::server::shutdown::{ShutdownOutcome, drain_and_shutdown};
 use crate::tls::{ReloadableTlsConfig, TlsError};
 
@@ -60,6 +61,8 @@ pub struct RunningProxy {
     pub admin_addr: SocketAddr,
     /// Shared admin-plane state (readiness, draining, metrics, reload).
     pub admin_state: AdminState,
+    /// Shared configuration reload coordinator (`SIGHUP` + `/admin/v1/config/reload`).
+    pub reloader: Arc<ConfigReloader>,
     /// Hot-reloadable TLS configuration handle, if `[tls]` is configured.
     pub tls_config: Option<ReloadableTlsConfig>,
     /// Task tracker covering all active connection tasks.
@@ -195,22 +198,23 @@ pub fn start_proxy_with_path(
         &handler,
     );
 
-    let admin_state = build_admin_state(
+    let (admin_addr, admin_state, reloader) = start_admin_and_reloader(
         cfg,
         &handler,
         config_path,
         tls_config.clone(),
         prometheus,
         admin_token,
-    );
-    let admin_addr = start_admin_server(&cfg.admin, admin_state.clone(), &tracker, &root_cancel)?;
-    admin_state.started.store(true, Ordering::Release);
+        &tracker,
+        &root_cancel,
+    )?;
 
     Ok(RunningProxy {
         listen_addr,
         tls_listen_addr,
         admin_addr,
         admin_state,
+        reloader,
         tls_config,
         tracker,
         accept_task,
@@ -221,6 +225,40 @@ pub fn start_proxy_with_path(
         graceful,
         active_data_conns,
     })
+}
+
+#[allow(clippy::too_many_arguments)] // reason: helper bundles admin server startup and reloader initialization
+fn start_admin_and_reloader(
+    cfg: &Config,
+    handler: &Arc<ProxyHandler>,
+    config_path: Option<PathBuf>,
+    tls_config: Option<ReloadableTlsConfig>,
+    prometheus: metrics_exporter_prometheus::PrometheusHandle,
+    token: Option<Arc<str>>,
+    tracker: &TaskTracker,
+    root_cancel: &CancellationToken,
+) -> Result<(SocketAddr, AdminState, Arc<ConfigReloader>), StartupError> {
+    let shared_config = Arc::new(ArcSwap::from_pointee(cfg.clone()));
+    let reloader = Arc::new(ConfigReloader::new(
+        Arc::clone(handler.state()),
+        Arc::clone(&shared_config),
+        config_path,
+        tls_config,
+        Arc::new(AtomicU64::new(1)),
+    ));
+    let admin_state = AdminState {
+        shared_state: Arc::clone(handler.state()),
+        config: shared_config,
+        reloader: Arc::clone(&reloader),
+        prometheus,
+        token,
+        is_loopback: cfg.admin.listen.ip().is_loopback(),
+        started: Arc::new(AtomicBool::new(false)),
+        draining: Arc::new(AtomicBool::new(false)),
+    };
+    let admin_addr = start_admin_server(&cfg.admin, admin_state.clone(), tracker, root_cancel)?;
+    admin_state.started.store(true, Ordering::Release);
+    Ok((admin_addr, admin_state, reloader))
 }
 
 #[allow(clippy::too_many_arguments)] // reason: TLS setup helper wires listener, limits, and graceful shutdown tokens
@@ -256,29 +294,6 @@ fn spawn_tls_if_configured(
         handshake_timeout,
     );
     (Some(tls_addr), Some(reloadable), Some(tls_task))
-}
-
-fn build_admin_state(
-    cfg: &Config,
-    handler: &Arc<ProxyHandler>,
-    config_path: Option<PathBuf>,
-    tls_config: Option<ReloadableTlsConfig>,
-    prometheus: metrics_exporter_prometheus::PrometheusHandle,
-    token: Option<Arc<str>>,
-) -> AdminState {
-    AdminState {
-        shared_state: Arc::clone(handler.state()),
-        config: Arc::new(ArcSwap::from_pointee(cfg.clone())),
-        config_path,
-        tls_config,
-        prometheus,
-        token,
-        is_loopback: cfg.admin.listen.ip().is_loopback(),
-        started: Arc::new(AtomicBool::new(false)),
-        draining: Arc::new(AtomicBool::new(false)),
-        reload_in_progress: Arc::new(AtomicBool::new(false)),
-        generation: Arc::new(AtomicU64::new(1)),
-    }
 }
 
 #[allow(clippy::too_many_arguments)] // reason: accept loop wiring requires listener, limits, graceful tracker, and shared handler

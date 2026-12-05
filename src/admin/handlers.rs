@@ -1,8 +1,7 @@
 //! HTTP handlers and shared state for the Ferrogate admin plane.
 
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arc_swap::ArcSwap;
 use axum::Json;
@@ -13,13 +12,13 @@ use metrics_exporter_prometheus::PrometheusHandle;
 use serde::Serialize;
 use tokio::time::Instant;
 
-use crate::config::{Config, ValidationMode, load_file, redacted_config, validate};
+use crate::config::{Config, ReloadErrorDetail, redacted_config};
 use crate::health::HealthStatus;
-use crate::observability::metrics::{breaker_state_label, record_config_reload};
+use crate::observability::metrics::breaker_state_label;
 use crate::observability::request_id::RequestId;
 use crate::resilience::BreakerState;
-use crate::tls::ReloadableTlsConfig;
-use crate::upstream::{Pool, RuntimeState, SharedState};
+use crate::server::reload::{ConfigReloader, ReloadOutcome};
+use crate::upstream::{Pool, SharedState};
 
 /// Shared state accessible by all admin-plane handlers and auth middleware.
 #[derive(Clone)]
@@ -28,10 +27,8 @@ pub struct AdminState {
     pub shared_state: SharedState,
     /// Lock-free handle to the active configuration.
     pub config: Arc<ArcSwap<Config>>,
-    /// Path to the configuration file on disk, if started from a file.
-    pub config_path: Option<PathBuf>,
-    /// Optional hot-reloadable TLS config handle.
-    pub tls_config: Option<ReloadableTlsConfig>,
+    /// Unified reload coordinator for `/admin/v1/config/reload` and `SIGHUP`.
+    pub reloader: Arc<ConfigReloader>,
     /// Prometheus metrics exporter handle.
     pub prometheus: PrometheusHandle,
     /// Expected bearer token (if configured).
@@ -42,19 +39,15 @@ pub struct AdminState {
     pub started: Arc<AtomicBool>,
     /// Set to `true` once graceful shutdown draining has begun.
     pub draining: Arc<AtomicBool>,
-    /// Guard preventing concurrent `/admin/v1/config/reload` executions.
-    pub reload_in_progress: Arc<AtomicBool>,
-    /// Monotonic configuration generation counter.
-    pub generation: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for AdminState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AdminState")
-            .field("config_path", &self.config_path)
             .field("is_loopback", &self.is_loopback)
             .field("started", &self.started.load(Ordering::Relaxed))
             .field("draining", &self.draining.load(Ordering::Relaxed))
+            .field("generation", &self.reloader.generation())
             .finish_non_exhaustive()
     }
 }
@@ -256,14 +249,6 @@ pub async fn get_upstream(State(state): State<AdminState>, Path(name): Path<Stri
     (StatusCode::OK, Json(view)).into_response()
 }
 
-struct ReloadGuard<'a>(&'a AtomicBool);
-
-impl Drop for ReloadGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 #[derive(Serialize)]
 struct ReloadAppliedResponse {
     result: &'static str,
@@ -275,148 +260,34 @@ struct ReloadAppliedResponse {
 #[derive(Serialize)]
 struct ReloadRejectedResponse {
     result: &'static str,
-    errors: Vec<ReloadErrorItem>,
-}
-
-#[derive(Serialize)]
-struct ReloadErrorItem {
-    path: String,
-    message: String,
-    hint: Option<String>,
-}
-
-fn diff_config_sections(old: &Config, new: &Config) -> (Vec<&'static str>, Vec<&'static str>) {
-    let mut changed = Vec::new();
-    let mut restart_required = Vec::new();
-
-    if old.server.listen != new.server.listen {
-        restart_required.push("server.listen");
-    }
-    if old.tls.as_ref().map(|t| t.listen) != new.tls.as_ref().map(|t| t.listen) {
-        restart_required.push("tls.listen");
-    }
-    if old.admin.listen != new.admin.listen {
-        restart_required.push("admin.listen");
-    }
-    if old.upstreams != new.upstreams {
-        changed.push("upstreams");
-    }
-    if old.routes != new.routes {
-        changed.push("routes");
-    }
-    if old.defaults != new.defaults {
-        changed.push("defaults");
-    }
-    if old.logging != new.logging {
-        changed.push("logging");
-    }
-
-    (changed, restart_required)
-}
-
-fn reload_rejected(errors: Vec<ReloadErrorItem>) -> Response {
-    record_config_reload(false);
-    tracing::error!(
-        event = "config_reload_failed",
-        errors = errors.len(),
-        "configuration reload rejected; keeping previous configuration"
-    );
-    (
-        StatusCode::UNPROCESSABLE_ENTITY,
-        Json(ReloadRejectedResponse {
-            result: "rejected",
-            errors,
-        }),
-    )
-        .into_response()
-}
-
-fn single_reload_error(path: &str, message: impl Into<String>) -> Response {
-    reload_rejected(vec![ReloadErrorItem {
-        path: path.to_owned(),
-        message: message.into(),
-        hint: None,
-    }])
+    errors: Vec<ReloadErrorDetail>,
 }
 
 /// `POST /admin/v1/config/reload` — validate and apply configuration from disk.
 pub async fn reload_config(State(state): State<AdminState>) -> Response {
-    if state
-        .reload_in_progress
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return admin_error_response(
+    match state.reloader.reload(false).await {
+        ReloadOutcome::InProgress => admin_error_response(
             StatusCode::CONFLICT,
             "reload_in_progress",
             "A reload is already running.",
-        );
+        ),
+        ReloadOutcome::Rejected(errors) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(ReloadRejectedResponse {
+                result: "rejected",
+                errors,
+            }),
+        )
+            .into_response(),
+        ReloadOutcome::Applied(applied) => (
+            StatusCode::OK,
+            Json(ReloadAppliedResponse {
+                result: "applied",
+                changed: applied.changed,
+                restart_required: applied.restart_required,
+                duration_ms: applied.duration_ms,
+            }),
+        )
+            .into_response(),
     }
-    let _guard = ReloadGuard(&state.reload_in_progress);
-    let started = Instant::now();
-
-    let Some(path) = state.config_path.clone() else {
-        return single_reload_error("config", "server was started without a config file path");
-    };
-
-    let loaded = match tokio::task::spawn_blocking(move || load_file(&path)).await {
-        Ok(Ok(cfg)) => cfg,
-        Ok(Err(err)) => return single_reload_error("config", err.to_string()),
-        Err(err) => return single_reload_error("config", err.to_string()),
-    };
-
-    let report = validate(&loaded.config, ValidationMode::Run);
-    if report.has_errors() {
-        let errors = report
-            .diagnostics
-            .iter()
-            .map(|d| ReloadErrorItem {
-                path: d.path.clone(),
-                message: d.message.clone(),
-                hint: d.hint.clone(),
-            })
-            .collect();
-        return reload_rejected(errors);
-    }
-
-    let new_runtime = match RuntimeState::from_config(&loaded.config) {
-        Ok(rt) => rt,
-        Err(err) => return single_reload_error("upstreams", err.to_string()),
-    };
-
-    if let (Some(_), Some(reloadable)) = (&loaded.config.tls, &state.tls_config)
-        && let Err(err) = reloadable.reload()
-    {
-        return single_reload_error("tls", err.to_string());
-    }
-
-    let prev_cfg = state.config.load();
-    let (changed, restart_required) = diff_config_sections(&prev_cfg, &loaded.config);
-
-    state.shared_state.store(Arc::new(new_runtime));
-    state.config.store(Arc::new(loaded.config));
-    let generation = state.generation.fetch_add(1, Ordering::AcqRel) + 1;
-
-    record_config_reload(true);
-    tracing::info!(
-        event = "config_reload_applied",
-        generation = generation,
-        changed = ?changed,
-        restart_required = ?restart_required,
-        "configuration reloaded"
-    );
-
-    #[allow(clippy::cast_possible_truncation)] // reason: reload duration in ms fits in u64
-    let duration_ms = started.elapsed().as_millis() as u64;
-
-    (
-        StatusCode::OK,
-        Json(ReloadAppliedResponse {
-            result: "applied",
-            changed,
-            restart_required,
-            duration_ms,
-        }),
-    )
-        .into_response()
 }
