@@ -24,7 +24,7 @@ use crate::proxy::client::BackendTarget;
 use crate::tls::{TlsError, build_upstream_connector};
 use crate::upstream::Pool;
 
-const MAX_CONCURRENT_PROBES: usize = 16;
+const MAX_CONCURRENT_PROBES: usize = 8;
 const HEALTH_USER_AGENT: &str = concat!("ferrogate-health/", env!("CARGO_PKG_VERSION"));
 
 type ProbeClient = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;
@@ -476,5 +476,10 @@ mod tests {
         cancel.cancel();
         tracker.close();
         tracker.wait().await;
+    }
+
+    #[test]
+    fn max_concurrent_probes_matches_security_bound() {
+        assert_eq!(MAX_CONCURRENT_PROBES, 8);
     }
 }
