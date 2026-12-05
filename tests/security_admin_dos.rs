@@ -577,6 +577,59 @@ async fn t_sc_01_canary_secrets_never_appear_in_redacted_config_admin_metrics_or
     backend.shutdown().await;
 }
 
+#[tokio::test]
+async fn sec_33_panicking_connection_task_is_isolated_and_releases_permit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener =
+        ferrogate::server::bind_tcp_listener(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let tracker = tokio_util::task::TaskTracker::new();
+    let cancel = CancellationToken::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_loop = Arc::clone(&calls);
+
+    let loop_tracker = tracker.clone();
+    let loop_cancel = cancel.clone();
+    let accept_task = tokio::spawn(async move {
+        ferrogate::server::run_accept_loop(
+            listener,
+            1,
+            loop_tracker,
+            loop_cancel,
+            move |mut stream, _| {
+                let n = calls_loop.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_ne!(n, 0, "simulated connection task panic");
+                    let _ = stream.write_all(b"OK").await;
+                }
+            },
+        )
+        .await;
+    });
+
+    // First connection triggers a panic inside its spawned task.
+    let mut c1 = TcpStream::connect(addr).await.unwrap();
+    let mut buf1 = [0_u8; 8];
+    assert_eq!(c1.read(&mut buf1).await.unwrap(), 0);
+
+    // Second connection must still acquire the single max_connections=1 permit and succeed.
+    let mut c2 = TcpStream::connect(addr).await.unwrap();
+    let mut buf2 = [0_u8; 8];
+    let n2 = tokio::time::timeout(Duration::from_secs(2), c2.read(&mut buf2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf2[..n2], b"OK");
+
+    cancel.cancel();
+    let _ = accept_task.await;
+    tracker.close();
+    tracker.wait().await;
+}
+
 #[test]
 fn t_st_01_non_test_src_has_forbid_unsafe_and_zero_panics_or_unsafe() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
