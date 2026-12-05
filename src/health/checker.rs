@@ -1,6 +1,7 @@
 //! Active HTTP health-probe task per upstream pool.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -11,12 +12,12 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{error, info, warn};
 
-use crate::config::model::HealthCheckConfig;
+use crate::config::model::{HealthCheckConfig, UpstreamTlsConfig};
 use crate::health::state::{HealthStateMachine, HealthStatus, StatusMatcher};
 use crate::observability::metrics::{HealthCheckResult, record_health_check, set_backend_healthy};
 use crate::proxy::client::BackendTarget;
@@ -112,8 +113,16 @@ impl HealthChecker {
         let mut join_set = JoinSet::new();
 
         for (idx, backend) in backends.iter().enumerate() {
-            let Ok(permit) = semaphore.clone().acquire_owned().await else {
-                break;
+            let permit = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    join_set.abort_all();
+                    return;
+                }
+                res = semaphore.clone().acquire_owned() => match res {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                },
             };
             let client = self.client.clone();
             let target = backend.target.clone();
@@ -213,6 +222,134 @@ pub fn spawn_health_checkers<'a>(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct CheckerFingerprint {
+    backend_urls: Vec<Arc<str>>,
+    health_check: HealthCheckConfig,
+    tls: Option<UpstreamTlsConfig>,
+}
+
+impl CheckerFingerprint {
+    fn from_pool(pool: &Pool) -> Self {
+        Self {
+            backend_urls: pool.backends().iter().map(|b| Arc::clone(&b.url)).collect(),
+            health_check: pool.health_check().clone(),
+            tls: pool.tls().cloned(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ActiveChecker {
+    fingerprint: CheckerFingerprint,
+    cancel: CancellationToken,
+    handle: JoinHandle<()>,
+}
+
+/// Manages active [`HealthChecker`] tasks across configuration reloads,
+/// cancelling removed/changed upstreams, starting new ones, and keeping unchanged ones.
+#[derive(Debug)]
+pub struct HealthCheckerSupervisor {
+    tracker: TaskTracker,
+    parent_cancel: CancellationToken,
+    active: Mutex<HashMap<Arc<str>, ActiveChecker>>,
+}
+
+impl HealthCheckerSupervisor {
+    /// Create a supervisor spawning checker tasks onto `tracker` under `parent_cancel`.
+    #[must_use]
+    pub fn new(tracker: TaskTracker, parent_cancel: CancellationToken) -> Self {
+        Self {
+            tracker,
+            parent_cancel,
+            active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Spawn initial [`HealthChecker`] tasks synchronously at startup.
+    pub fn start_initial<'a>(&self, pools: impl IntoIterator<Item = &'a Arc<Pool>>) {
+        let _ = self.reconcile_inner(pools);
+    }
+
+    /// Reconcile running health checkers against the reloaded `pools`:
+    /// cancel removed or modified upstreams, keep unchanged upstreams running,
+    /// and start checkers for newly added or modified upstreams.
+    pub async fn reconcile<'a>(&self, pools: impl IntoIterator<Item = &'a Arc<Pool>>) {
+        let cancelled = self.reconcile_inner(pools);
+        for handle in cancelled {
+            let _ = handle.await;
+        }
+    }
+
+    /// Return the sorted list of upstream names with an active checker task.
+    #[must_use]
+    pub fn active_upstreams(&self) -> Vec<String> {
+        let guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut names: Vec<String> = guard.keys().map(|name| name.as_ref().to_owned()).collect();
+        names.sort();
+        names
+    }
+
+    fn reconcile_inner<'a>(
+        &self,
+        pools: impl IntoIterator<Item = &'a Arc<Pool>>,
+    ) -> Vec<JoinHandle<()>> {
+        let desired: HashMap<Arc<str>, (Arc<Pool>, CheckerFingerprint)> = pools
+            .into_iter()
+            .map(|pool| {
+                (
+                    Arc::clone(pool.name()),
+                    (Arc::clone(pool), CheckerFingerprint::from_pool(pool)),
+                )
+            })
+            .collect();
+
+        let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut next_active = HashMap::with_capacity(desired.len());
+        let mut cancelled_handles = Vec::new();
+
+        for (name, entry) in guard.drain() {
+            if let Some((_, desired_fp)) = desired.get(&name)
+                && entry.fingerprint == *desired_fp
+            {
+                next_active.insert(name, entry);
+                continue;
+            }
+            entry.cancel.cancel();
+            cancelled_handles.push(entry.handle);
+        }
+
+        for (name, (pool, fingerprint)) in desired {
+            if next_active.contains_key(&name) {
+                continue;
+            }
+            let checker = match HealthChecker::try_new(pool) {
+                Ok(checker) => checker,
+                Err(err) => {
+                    error!(upstream = %name, error = %err, "failed to initialize health checker");
+                    continue;
+                }
+            };
+            let cancel = self.parent_cancel.child_token();
+            let task_cancel = cancel.clone();
+            let handle = self.tracker.spawn(async move {
+                checker.run(task_cancel).await;
+            });
+            next_active.insert(
+                name,
+                ActiveChecker {
+                    fingerprint,
+                    cancel,
+                    handle,
+                },
+            );
+        }
+
+        *guard = next_active;
+        cancelled_handles
+    }
+}
+
 async fn probe_backend(
     client: &ProbeClient,
     target: &BackendTarget,
@@ -292,5 +429,52 @@ mod tests {
             let d = jittered_interval(base, &mut state);
             assert!(d >= min && d <= max, "jittered {d:?} outside [4s, 6s]");
         }
+    }
+
+    #[tokio::test]
+    async fn supervisor_reconcile_keeps_unchanged_cancels_removed_and_starts_new() {
+        use crate::config::model::{
+            BackendConfig, CircuitBreakerConfig, LbAlgorithm, PoolConfig, RetryConfig,
+            TimeoutDefaults, TimeoutOverrides, UpstreamConfig,
+        };
+
+        let make_pool = |name: &str, url: &str| {
+            let cfg = UpstreamConfig {
+                name: name.to_owned(),
+                algorithm: LbAlgorithm::RoundRobin,
+                backends: vec![BackendConfig {
+                    url: url.to_owned(),
+                    weight: None,
+                }],
+                timeouts: TimeoutOverrides::default(),
+                pool: PoolConfig::default(),
+                tls: None,
+                health_check: HealthCheckConfig {
+                    interval: Duration::from_secs(60),
+                    ..HealthCheckConfig::default()
+                },
+                circuit_breaker: CircuitBreakerConfig::default(),
+                retry: RetryConfig::default(),
+            };
+            Arc::new(Pool::from_config(&cfg, &TimeoutDefaults::default()).unwrap())
+        };
+
+        let tracker = TaskTracker::new();
+        let cancel = CancellationToken::new();
+        let supervisor = HealthCheckerSupervisor::new(tracker.clone(), cancel.clone());
+
+        let pool_a = make_pool("alpha", "http://127.0.0.1:9");
+        let pool_b = make_pool("beta", "http://127.0.0.1:9");
+        supervisor.start_initial([&pool_a, &pool_b]);
+        assert_eq!(supervisor.active_upstreams(), vec!["alpha", "beta"]);
+
+        let pool_a_same = make_pool("alpha", "http://127.0.0.1:9");
+        let pool_c = make_pool("gamma", "http://127.0.0.1:9");
+        supervisor.reconcile([&pool_a_same, &pool_c]).await;
+        assert_eq!(supervisor.active_upstreams(), vec!["alpha", "gamma"]);
+
+        cancel.cancel();
+        tracker.close();
+        tracker.wait().await;
     }
 }

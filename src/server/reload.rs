@@ -10,9 +10,10 @@ use arc_swap::ArcSwap;
 use crate::config::{
     Config, ReloadErrorDetail, diff_config_sections, load_and_validate_for_reload,
 };
+use crate::health::HealthCheckerSupervisor;
 use crate::observability::metrics::record_config_reload;
 use crate::tls::ReloadableTlsConfig;
-use crate::upstream::{RuntimeState, SharedState};
+use crate::upstream::{Pool, RuntimeState, SharedState};
 
 /// Outcome returned by [`ConfigReloader::reload`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +55,7 @@ pub struct ConfigReloader {
     config: Arc<ArcSwap<Config>>,
     config_path: Option<PathBuf>,
     tls_config: Option<ReloadableTlsConfig>,
+    health_supervisor: Option<Arc<HealthCheckerSupervisor>>,
     reload_in_progress: AtomicBool,
     generation: Arc<AtomicU64>,
 }
@@ -66,6 +68,7 @@ impl ConfigReloader {
         config: Arc<ArcSwap<Config>>,
         config_path: Option<PathBuf>,
         tls_config: Option<ReloadableTlsConfig>,
+        health_supervisor: Option<Arc<HealthCheckerSupervisor>>,
         generation: Arc<AtomicU64>,
     ) -> Self {
         Self {
@@ -73,6 +76,7 @@ impl ConfigReloader {
             config,
             config_path,
             tls_config,
+            health_supervisor,
             reload_in_progress: AtomicBool::new(false),
             generation,
         }
@@ -111,10 +115,12 @@ impl ConfigReloader {
                 }
             };
 
-        let new_runtime = match RuntimeState::from_config(&loaded.config) {
-            Ok(rt) => rt,
-            Err(err) => return reject_single("upstreams", err.to_string()),
-        };
+        let prev_runtime = self.shared_state.load_full();
+        let new_runtime =
+            match RuntimeState::from_config_with_previous(&loaded.config, Some(&prev_runtime)) {
+                Ok(rt) => rt,
+                Err(err) => return reject_single("upstreams", err.to_string()),
+            };
 
         if let (Some(tls_cfg), Some(reloadable)) = (&loaded.config.tls, &self.tls_config)
             && (!from_sighup || tls_cfg.reload_on_sighup)
@@ -135,8 +141,13 @@ impl ConfigReloader {
             );
         }
 
-        self.shared_state.store(Arc::new(new_runtime));
+        let new_runtime = Arc::new(new_runtime);
+        let new_pools: Vec<Arc<Pool>> = new_runtime.pools().cloned().collect();
+        self.shared_state.store(new_runtime);
         self.config.store(Arc::new(loaded.config));
+        if let Some(ref supervisor) = self.health_supervisor {
+            supervisor.reconcile(&new_pools).await;
+        }
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
 
         record_config_reload(true);

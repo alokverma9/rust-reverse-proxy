@@ -16,7 +16,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::admin::{AdminError, AdminState, load_admin_token, start_admin_server};
 use crate::config::Config;
-use crate::health::spawn_health_checkers;
+use crate::health::HealthCheckerSupervisor;
 use crate::observability::metrics::{ListenerKind, init_metrics};
 use crate::policy::{DEFAULT_RATE_LIMIT_GC_INTERVAL, spawn_rate_limit_gc};
 use crate::proxy::client::ClientError;
@@ -162,9 +162,13 @@ pub fn start_proxy_with_path(
     let graceful = Arc::new(GracefulShutdown::new());
     let active_data_conns = Arc::new(AtomicUsize::new(0));
 
+    let health_supervisor = Arc::new(HealthCheckerSupervisor::new(
+        tracker.clone(),
+        root_cancel.clone(),
+    ));
     {
         let state = handler.state().load();
-        spawn_health_checkers(state.pools(), &tracker, &root_cancel);
+        health_supervisor.start_initial(state.pools());
     }
     spawn_rate_limit_gc(
         Arc::clone(handler.state()),
@@ -203,6 +207,7 @@ pub fn start_proxy_with_path(
         &handler,
         config_path,
         tls_config.clone(),
+        Some(health_supervisor),
         prometheus,
         admin_token,
         &tracker,
@@ -233,6 +238,7 @@ fn start_admin_and_reloader(
     handler: &Arc<ProxyHandler>,
     config_path: Option<PathBuf>,
     tls_config: Option<ReloadableTlsConfig>,
+    health_supervisor: Option<Arc<HealthCheckerSupervisor>>,
     prometheus: metrics_exporter_prometheus::PrometheusHandle,
     token: Option<Arc<str>>,
     tracker: &TaskTracker,
@@ -244,6 +250,7 @@ fn start_admin_and_reloader(
         Arc::clone(&shared_config),
         config_path,
         tls_config,
+        health_supervisor,
         Arc::new(AtomicU64::new(1)),
     ));
     let admin_state = AdminState {

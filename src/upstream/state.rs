@@ -52,11 +52,31 @@ impl RuntimeState {
     ///
     /// Returns [`ClientError::InvalidBackendUrl`] if any backend URL cannot be parsed.
     pub fn from_config(cfg: &Config) -> Result<Self, ClientError> {
+        Self::from_config_with_previous(cfg, None)
+    }
+
+    /// Build a [`RuntimeState`] from `cfg`, reusing [`crate::upstream::BackendShared`]
+    /// from `previous` whenever `(upstream_name, backend_url)` is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidBackendUrl`] if any backend URL cannot be parsed.
+    pub fn from_config_with_previous(
+        cfg: &Config,
+        previous: Option<&Self>,
+    ) -> Result<Self, ClientError> {
         let router = Router::from_routes(&cfg.routes);
         let mut upstreams = HashMap::with_capacity(cfg.upstreams.len());
 
         for u_cfg in &cfg.upstreams {
-            let pool = Arc::new(Pool::from_config(u_cfg, &cfg.defaults.timeouts)?);
+            let prev_pool = previous
+                .and_then(|prev| prev.pool(&u_cfg.name))
+                .map(Arc::as_ref);
+            let pool = Arc::new(Pool::from_config_with_previous(
+                u_cfg,
+                &cfg.defaults.timeouts,
+                prev_pool,
+            )?);
             upstreams.insert(Arc::clone(pool.name()), pool);
         }
 
@@ -150,4 +170,69 @@ impl RuntimeState {
 pub fn new_shared_state(cfg: &Config) -> Result<SharedState, ClientError> {
     let state = RuntimeState::from_config(cfg)?;
     Ok(Arc::new(ArcSwap::from_pointee(state)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::model::{
+        BackendConfig, CircuitBreakerConfig, HealthCheckConfig, LbAlgorithm, PoolConfig,
+        RetryConfig, TimeoutOverrides, UpstreamConfig,
+    };
+    use crate::health::HealthStatus;
+
+    fn upstream_cfg(name: &str, urls: &[&str]) -> UpstreamConfig {
+        UpstreamConfig {
+            name: name.to_owned(),
+            algorithm: LbAlgorithm::RoundRobin,
+            backends: urls
+                .iter()
+                .map(|url| BackendConfig {
+                    url: (*url).to_owned(),
+                    weight: None,
+                })
+                .collect(),
+            timeouts: TimeoutOverrides::default(),
+            pool: PoolConfig::default(),
+            tls: None,
+            health_check: HealthCheckConfig::default(),
+            circuit_breaker: CircuitBreakerConfig::default(),
+            retry: RetryConfig::default(),
+        }
+    }
+
+    #[test]
+    fn from_config_with_previous_preserves_backend_shared_for_unchanged_pairs() {
+        let mut cfg1 = Config::default();
+        cfg1.upstreams.push(upstream_cfg(
+            "api",
+            &["http://127.0.0.1:3001", "http://127.0.0.1:3002"],
+        ));
+        let state1 = RuntimeState::from_config(&cfg1).unwrap();
+        let pool1 = state1.pool("api").unwrap();
+        pool1.backends()[0]
+            .shared
+            .set_health_status(HealthStatus::Unhealthy);
+        let _inflight = pool1.backends()[0].acquire_inflight();
+
+        let mut cfg2 = Config::default();
+        cfg2.upstreams.push(upstream_cfg(
+            "api",
+            &["http://127.0.0.1:3001", "http://127.0.0.1:3003"],
+        ));
+        let state2 = RuntimeState::from_config_with_previous(&cfg2, Some(&state1)).unwrap();
+        let pool2 = state2.pool("api").unwrap();
+
+        assert!(Arc::ptr_eq(
+            &pool1.backends()[0].shared,
+            &pool2.backends()[0].shared
+        ));
+        assert_eq!(pool2.backends()[0].health_status(), HealthStatus::Unhealthy);
+        assert_eq!(pool2.backends()[0].inflight_count(), 1);
+        assert!(!Arc::ptr_eq(
+            &pool1.backends()[1].shared,
+            &pool2.backends()[1].shared
+        ));
+        assert_eq!(pool2.backends()[1].health_status(), HealthStatus::Unknown);
+    }
 }

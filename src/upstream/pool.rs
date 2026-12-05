@@ -1,5 +1,6 @@
 //! Upstream backend pool and load-balanced selection.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -52,7 +53,7 @@ pub struct Pool {
     health_check: HealthCheckConfig,
     circuit_breaker: CircuitBreakerConfig,
     tls: Option<UpstreamTlsConfig>,
-    all_unhealthy_logged: AtomicBool,
+    all_unhealthy_logged: Arc<AtomicBool>,
 }
 
 impl Pool {
@@ -65,16 +66,40 @@ impl Pool {
         cfg: &UpstreamConfig,
         defaults: &TimeoutDefaults,
     ) -> Result<Self, ClientError> {
+        Self::from_config_with_previous(cfg, defaults, None)
+    }
+
+    /// Construct a [`Pool`] from [`UpstreamConfig`], reusing shared atomic state
+    /// (`health`, `breaker`, `inflight`) from `previous` for matching backend URLs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidBackendUrl`] if any backend URL is invalid.
+    pub fn from_config_with_previous(
+        cfg: &UpstreamConfig,
+        defaults: &TimeoutDefaults,
+        previous: Option<&Self>,
+    ) -> Result<Self, ClientError> {
+        let prev_by_url: HashMap<&str, &Arc<Backend>> = previous.map_or_default(|pool| {
+            pool.backends
+                .iter()
+                .map(|backend| (backend.url.as_ref(), backend))
+                .collect()
+        });
+
         let mut backends = Vec::with_capacity(cfg.backends.len());
         let mut weights = Vec::with_capacity(cfg.backends.len());
 
         let upstream_name: Arc<str> = Arc::from(cfg.name.as_str());
         for b_cfg in &cfg.backends {
+            let shared = prev_by_url
+                .get(b_cfg.url.as_str())
+                .map(|prev| Arc::clone(&prev.shared));
             let backend = Arc::new(Backend::from_config_with_labels(
                 b_cfg,
                 &cfg.circuit_breaker,
                 Some(Arc::clone(&upstream_name)),
-                None,
+                shared,
             )?);
             weights.push(backend.weight);
             backends.push(backend);
@@ -83,6 +108,10 @@ impl Pool {
         let balancer = Balancer::from_algorithm(cfg.algorithm, &weights);
         let connect_timeout = cfg.timeouts.connect.unwrap_or(defaults.connect);
         let client = UpstreamClient::new(&cfg.pool, cfg.tls.as_ref(), connect_timeout)?;
+        let all_unhealthy_logged = previous.map_or_else(
+            || Arc::new(AtomicBool::new(false)),
+            |pool| Arc::clone(&pool.all_unhealthy_logged),
+        );
 
         Ok(Self {
             name: upstream_name,
@@ -94,7 +123,7 @@ impl Pool {
             health_check: cfg.health_check.clone(),
             circuit_breaker: cfg.circuit_breaker.clone(),
             tls: cfg.tls.clone(),
-            all_unhealthy_logged: AtomicBool::new(false),
+            all_unhealthy_logged,
         })
     }
 
@@ -116,7 +145,7 @@ impl Pool {
             health_check: HealthCheckConfig::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
             tls: None,
-            all_unhealthy_logged: AtomicBool::new(false),
+            all_unhealthy_logged: Arc::new(AtomicBool::new(false)),
         }
     }
 
