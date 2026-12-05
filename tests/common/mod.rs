@@ -383,7 +383,10 @@ pub async fn shutdown_proxy(running: RunningProxy, cancel: CancellationToken) {
     running.tracker.wait().await;
 }
 
-pub async fn send_http1(addr: SocketAddr, req: Request<Full<Bytes>>) -> Response<Incoming> {
+pub async fn send_http1(addr: SocketAddr, mut req: Request<Full<Bytes>>) -> Response<Incoming> {
+    req.headers_mut()
+        .entry(http::header::HOST)
+        .or_insert_with(|| http::HeaderValue::from_static("localhost"));
     let stream = TcpStream::connect(addr).await.unwrap();
     let io = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.unwrap();

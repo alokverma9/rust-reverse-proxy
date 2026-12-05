@@ -79,7 +79,8 @@ impl From<ClientError> for ProxyError {
             ClientError::InvalidBackendUrl { .. }
             | ClientError::InvalidUpstreamUri(_)
             | ClientError::Upstream(_)
-            | ClientError::Tls(_) => Self::BadGateway(err.to_string()),
+            | ClientError::Tls(_)
+            | ClientError::ResponseHeadersTooLarge => Self::BadGateway(err.to_string()),
         }
     }
 }

@@ -26,6 +26,11 @@ use crate::proxy::headers::{
 use crate::resilience::{EffectiveTimeouts, IdleTimeoutBody};
 use crate::tls::{TlsError, build_upstream_connector};
 
+/// Maximum total upstream response header bytes accepted before returning `502 Bad Gateway` (SEC-10).
+pub const MAX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
+/// Maximum number of upstream response headers accepted before returning `502 Bad Gateway` (SEC-10).
+pub const MAX_RESPONSE_HEADERS: usize = 100;
+
 /// Type-erased error used for streaming request and response bodies.
 pub type BoxError = Box<dyn StdError + Send + Sync>;
 
@@ -72,6 +77,10 @@ pub enum ClientError {
     /// Invalid upstream TLS configuration (CA bundle or server name).
     #[error(transparent)]
     Tls(#[from] TlsError),
+
+    /// Upstream returned response headers exceeding configured bounds (`SEC-10`).
+    #[error("upstream response headers exceed configured limit")]
+    ResponseHeadersTooLarge,
 }
 
 impl ClientError {
@@ -173,6 +182,7 @@ impl UpstreamClient {
             .timer(TokioTimer::new())
             .pool_idle_timeout(pool.idle_timeout)
             .pool_max_idle_per_host(pool.idle_per_host as usize)
+            .http1_max_buf_size(MAX_RESPONSE_HEADER_BYTES)
             .build(connector);
 
         Ok(Self { inner })
@@ -195,6 +205,7 @@ impl UpstreamClient {
         backend: &BackendTarget,
         peer_ip: IpAddr,
         proto: &str,
+        original_host: Option<&str>,
         request_id: &RequestId,
         preserve_host: bool,
         add_via: bool,
@@ -216,6 +227,7 @@ impl UpstreamClient {
             RequestHeaderPolicy {
                 peer_ip,
                 proto,
+                original_host,
                 backend_authority: &backend.authority,
                 preserve_host,
                 add_via,
@@ -231,6 +243,16 @@ impl UpstreamClient {
             .map_err(|_| ClientError::ResponseHeaderTimeout)??;
 
         let (mut parts, body) = resp.into_parts();
+        let resp_header_bytes: usize = parts
+            .headers
+            .iter()
+            .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 4)
+            .sum();
+        if parts.headers.len() > MAX_RESPONSE_HEADERS
+            || resp_header_bytes > MAX_RESPONSE_HEADER_BYTES
+        {
+            return Err(ClientError::ResponseHeadersTooLarge);
+        }
         rewrite_response_headers(&mut parts.headers, request_id, add_via);
         if let Some(tx) = transforms {
             tx.apply_response_headers(&mut parts.headers);

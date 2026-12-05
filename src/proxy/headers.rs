@@ -55,6 +55,8 @@ pub struct RequestHeaderPolicy<'a> {
     pub peer_ip: IpAddr,
     /// Inbound protocol (`"http"` or `"https"`).
     pub proto: &'a str,
+    /// Validated inbound authority (`Host` or HTTP/2 `:authority`), if already extracted.
+    pub original_host: Option<&'a str>,
     /// Backend authority (`host:port`) used when `preserve_host` is false.
     pub backend_authority: &'a str,
     /// Preserve the inbound `Host` header instead of replacing with `backend_authority`.
@@ -70,10 +72,12 @@ pub fn rewrite_request_headers(
     request_id: &RequestId,
     policy: RequestHeaderPolicy<'_>,
 ) {
-    let original_host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let original_host = policy.original_host.map(str::to_owned).or_else(|| {
+        headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    });
 
     strip_hop_by_hop(headers);
 
@@ -81,10 +85,11 @@ pub fn rewrite_request_headers(
         && let Ok(authority) = HeaderValue::from_str(policy.backend_authority)
     {
         headers.insert(header::HOST, authority);
-    } else if !headers.contains_key(header::HOST)
-        && let Ok(authority) = HeaderValue::from_str(policy.backend_authority)
-    {
-        headers.insert(header::HOST, authority);
+    } else if !headers.contains_key(header::HOST) {
+        let fallback_host = original_host.as_deref().unwrap_or(policy.backend_authority);
+        if let Ok(authority) = HeaderValue::from_str(fallback_host) {
+            headers.insert(header::HOST, authority);
+        }
     }
 
     append_forwarded_for(headers, policy.peer_ip);
@@ -209,6 +214,7 @@ mod tests {
             RequestHeaderPolicy {
                 peer_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
                 proto: "http",
+                original_host: None,
                 backend_authority: "127.0.0.1:9000",
                 preserve_host: false,
                 add_via: true,
@@ -242,6 +248,7 @@ mod tests {
             RequestHeaderPolicy {
                 peer_ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
                 proto: "https",
+                original_host: None,
                 backend_authority: "127.0.0.1:9000",
                 preserve_host: true,
                 add_via: false,

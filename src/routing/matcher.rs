@@ -183,6 +183,168 @@ impl Router {
     }
 }
 
+/// Validated inbound host information extracted from `Host` and/or HTTP/2 `:authority`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedHost {
+    /// Original validated authority string (`host` or `host:port`).
+    pub raw: String,
+    /// Lowercase hostname without port, used for route matching.
+    pub hostname: String,
+}
+
+/// Validate a `Host` header or `:authority` value per RFC 9110 §7.2 / SEC-06.
+///
+/// Rejects empty values, whitespace, control characters, userinfo (`@`),
+/// path/query/fragment delimiters (`/`, `?`, `#`, `\`), invalid IPv6 literals,
+/// and non-numeric or zero ports. Returns the lowercase hostname without port.
+///
+/// # Errors
+///
+/// Returns a static error description if `raw` is not a valid authority.
+pub fn validate_host_authority(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() {
+        return Err("Host header must not be empty");
+    }
+    if raw.bytes().any(|b| {
+        b.is_ascii_whitespace()
+            || b.is_ascii_control()
+            || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\')
+    }) {
+        return Err("Host header contains invalid authority characters");
+    }
+
+    let auth: http::uri::Authority = raw
+        .parse()
+        .map_err(|_| "Host header is not a valid authority")?;
+    if auth.as_str() != raw {
+        return Err("Host header is not a canonical authority");
+    }
+
+    let host_only = if let Some(after_bracket) = raw.strip_prefix('[') {
+        let Some((ip_str, rest)) = after_bracket.split_once(']') else {
+            return Err("Host header has unclosed IPv6 bracket");
+        };
+        if ip_str.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("Host header contains invalid IPv6 literal");
+        }
+        if !rest.is_empty() {
+            let Some(port_str) = rest.strip_prefix(':') else {
+                return Err("Host header has unexpected trailing characters after IPv6 literal");
+            };
+            validate_host_port(port_str)?;
+        }
+        &raw[..=ip_str.len() + 1]
+    } else if let Some((h, port_str)) = raw.split_once(':') {
+        if h.is_empty() || h.contains(':') || h.contains('[') || h.contains(']') {
+            return Err("Host header has invalid host/port syntax");
+        }
+        validate_host_port(port_str)?;
+        h
+    } else {
+        if raw.contains('[') || raw.contains(']') {
+            return Err("Host header contains stray IPv6 bracket");
+        }
+        raw
+    };
+
+    if host_only.is_empty() {
+        return Err("Host header hostname must not be empty");
+    }
+    if !host_only.starts_with('[')
+        && !host_only
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err("Host header contains unsupported hostname characters");
+    }
+
+    Ok(host_only.to_ascii_lowercase())
+}
+
+fn validate_host_port(port_str: &str) -> Result<u16, &'static str> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Host header port must be numeric");
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "Host header port out of range")?;
+    if port == 0 {
+        return Err("Host header port must be non-zero");
+    }
+    Ok(port)
+}
+
+fn canonical_authority_for_cmp(raw: &str) -> Option<(String, Option<u16>)> {
+    let host = validate_host_authority(raw).ok()?;
+    let port = raw
+        .parse::<http::uri::Authority>()
+        .ok()
+        .and_then(|a| a.port_u16());
+    Some((host, port))
+}
+
+/// Validate inbound `Host` header(s) and HTTP/2 `:authority` per SEC-06.
+///
+/// Enforces:
+/// - At most one `Host` header (duplicate `Host` headers are rejected).
+/// - Any `Host` header present is a valid `host[:port]` authority.
+/// - HTTP/1.x requests MUST include a `Host` header.
+/// - HTTP/2 requests MUST include `:authority` or `Host`; if both are present,
+///   they must refer to the same host and port.
+///
+/// # Errors
+///
+/// Returns a static error reason suitable for a `400 Bad Request` response.
+pub fn validate_request_host<B>(req: &Request<B>) -> Result<ValidatedHost, &'static str> {
+    let mut host_iter = req.headers().get_all(header::HOST).iter();
+    let header_host = match (host_iter.next(), host_iter.next()) {
+        (_, Some(_)) => return Err("duplicate Host header"),
+        (Some(val), None) => {
+            let s = val.to_str().map_err(|_| "Host header is not valid ASCII")?;
+            let hostname = validate_host_authority(s)?;
+            Some((s.to_owned(), hostname))
+        }
+        (None, None) => None,
+    };
+
+    if req.version() == http::Version::HTTP_2 {
+        let uri_auth = match req.uri().authority() {
+            Some(auth) => {
+                let s = auth.as_str();
+                let hostname = validate_host_authority(s)?;
+                Some((s.to_owned(), hostname))
+            }
+            None => None,
+        };
+
+        return match (header_host, uri_auth) {
+            (Some((h_raw, h_name)), Some((u_raw, _))) => {
+                if canonical_authority_for_cmp(&h_raw) != canonical_authority_for_cmp(&u_raw) {
+                    return Err("conflicting Host header and :authority");
+                }
+                Ok(ValidatedHost {
+                    raw: h_raw,
+                    hostname: h_name,
+                })
+            }
+            (Some((h_raw, h_name)), None) => Ok(ValidatedHost {
+                raw: h_raw,
+                hostname: h_name,
+            }),
+            (None, Some((u_raw, u_name))) => Ok(ValidatedHost {
+                raw: u_raw,
+                hostname: u_name,
+            }),
+            (None, None) => Err("missing :authority or Host header"),
+        };
+    }
+
+    let Some((raw, hostname)) = header_host else {
+        return Err("missing Host header");
+    };
+    Ok(ValidatedHost { raw, hostname })
+}
+
 /// Extract the lowercase hostname (without port) from an HTTP request's `Host`
 /// header or URI authority.
 #[must_use]
@@ -298,6 +460,62 @@ mod tests {
         assert!(router.match_request(Some("a.example.com"), "/").is_some());
         assert!(router.match_request(Some("example.com"), "/").is_none());
         assert!(router.match_request(Some("a.b.example.com"), "/").is_none());
+    }
+
+    #[test]
+    fn host_validation_enforces_single_valid_authority_and_h2_consistency() {
+        assert_eq!(
+            validate_host_authority("API.Example.Com:8080"),
+            Ok("api.example.com".to_owned())
+        );
+        assert_eq!(
+            validate_host_authority("[::1]:8443"),
+            Ok("[::1]".to_owned())
+        );
+        for bad in [
+            "",
+            "bad host",
+            "user@evil.test",
+            "example.com/path",
+            "example.com:0",
+            "example.com:99999",
+            "example.com:abc",
+            "example.com:",
+            "[::1",
+        ] {
+            assert!(
+                validate_host_authority(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+
+        let missing_h1 = Request::builder().uri("/").body(()).unwrap();
+        assert!(validate_request_host(&missing_h1).is_err());
+
+        let dup_h1 = Request::builder()
+            .uri("/")
+            .header(header::HOST, "a.example")
+            .header(header::HOST, "b.example")
+            .body(())
+            .unwrap();
+        assert!(validate_request_host(&dup_h1).is_err());
+
+        let h2_ok = Request::builder()
+            .version(http::Version::HTTP_2)
+            .uri("https://Api.Example.com:8443/v1")
+            .body(())
+            .unwrap();
+        let validated = validate_request_host(&h2_ok).unwrap();
+        assert_eq!(validated.raw, "Api.Example.com:8443");
+        assert_eq!(validated.hostname, "api.example.com");
+
+        let h2_conflict = Request::builder()
+            .version(http::Version::HTTP_2)
+            .uri("https://a.example/v1")
+            .header(header::HOST, "b.example")
+            .body(())
+            .unwrap();
+        assert!(validate_request_host(&h2_conflict).is_err());
     }
 
     proptest! {
