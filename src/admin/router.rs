@@ -38,12 +38,15 @@ async fn require_bearer_auth(
         .get::<ConnectInfo<SocketAddr>>()
         .map_or_else(|| "unknown".to_owned(), |ci| ci.0.ip().to_string());
 
-    let Some(expected) = state.token.as_deref() else {
-        tracing::warn!(
-            event = "admin_auth_failed",
-            client_ip = %client_ip,
-            "admin authentication failed"
-        );
+    let Some(expected) = state.token.as_ref().map(|s| s.expose().as_ref()) else {
+        if let Some(suppressed) = state.auth_log_gate.try_acquire() {
+            tracing::warn!(
+                event = "admin_auth_failed",
+                client_ip = %client_ip,
+                suppressed,
+                "admin authentication failed"
+            );
+        }
         return unauthorized_response();
     };
 
@@ -53,11 +56,14 @@ async fn require_bearer_auth(
         .and_then(|v| v.to_str().ok());
 
     if !verify_bearer_token(auth_header, expected) {
-        tracing::warn!(
-            event = "admin_auth_failed",
-            client_ip = %client_ip,
-            "admin authentication failed"
-        );
+        if let Some(suppressed) = state.auth_log_gate.try_acquire() {
+            tracing::warn!(
+                event = "admin_auth_failed",
+                client_ip = %client_ip,
+                suppressed,
+                "admin authentication failed"
+            );
+        }
         return unauthorized_response();
     }
 

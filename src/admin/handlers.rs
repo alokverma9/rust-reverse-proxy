@@ -12,8 +12,9 @@ use metrics_exporter_prometheus::PrometheusHandle;
 use serde::Serialize;
 use tokio::time::Instant;
 
-use crate::config::{Config, ReloadErrorDetail, redacted_config};
+use crate::config::{Config, ReloadErrorDetail, Secret, redacted_config};
 use crate::health::HealthStatus;
+use crate::observability::logging::RateLimitedLogGate;
 use crate::observability::metrics::breaker_state_label;
 use crate::observability::request_id::RequestId;
 use crate::resilience::BreakerState;
@@ -32,7 +33,9 @@ pub struct AdminState {
     /// Prometheus metrics exporter handle.
     pub prometheus: PrometheusHandle,
     /// Expected bearer token (if configured).
-    pub token: Option<Arc<str>>,
+    pub token: Option<Secret<Arc<str>>>,
+    /// Rate limiter for admin auth-failure warning logs (`SEC-27`).
+    pub auth_log_gate: Arc<RateLimitedLogGate>,
     /// Whether the admin listener is bound to a loopback address.
     pub is_loopback: bool,
     /// Set to `true` once startup has completed.

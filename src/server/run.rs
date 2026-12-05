@@ -15,8 +15,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::admin::{AdminError, AdminState, load_admin_token, start_admin_server};
-use crate::config::Config;
+use crate::config::{Config, Secret};
 use crate::health::HealthCheckerSupervisor;
+use crate::observability::logging::RateLimitedLogGate;
 use crate::observability::metrics::{ListenerKind, init_metrics};
 use crate::policy::{DEFAULT_RATE_LIMIT_GC_INTERVAL, spawn_rate_limit_gc};
 use crate::proxy::client::ClientError;
@@ -131,6 +132,28 @@ fn prepare_tls_setup(cfg: &Config) -> Result<Option<TlsSetup>, StartupError> {
     )))
 }
 
+fn init_health_and_gc(
+    handler: &ProxyHandler,
+    tracker: &TaskTracker,
+    root_cancel: &CancellationToken,
+) -> Arc<HealthCheckerSupervisor> {
+    let health_supervisor = Arc::new(HealthCheckerSupervisor::new(
+        tracker.clone(),
+        root_cancel.clone(),
+    ));
+    {
+        let state = handler.state().load();
+        health_supervisor.start_initial(state.pools());
+    }
+    spawn_rate_limit_gc(
+        Arc::clone(handler.state()),
+        tracker,
+        root_cancel,
+        DEFAULT_RATE_LIMIT_GC_INTERVAL,
+    );
+    health_supervisor
+}
+
 /// Bind the configured listener(s) with an optional on-disk `config_path`
 /// used by `POST /admin/v1/config/reload`.
 ///
@@ -144,7 +167,8 @@ pub fn start_proxy_with_path(
     cancel: &CancellationToken,
 ) -> Result<RunningProxy, StartupError> {
     let prometheus = init_metrics();
-    let admin_token = load_admin_token(&cfg.admin)?.map(Arc::<str>::from);
+    let admin_token =
+        load_admin_token(&cfg.admin)?.map(|s| Secret::new(Arc::<str>::from(s.expose().as_str())));
 
     let listener = bind_tcp_listener(cfg.server.listen)?;
     let listen_addr = listener.local_addr().map_err(|source| ServerError::Bind {
@@ -161,21 +185,7 @@ pub fn start_proxy_with_path(
     let force_close_cancel = root_cancel.child_token();
     let graceful = Arc::new(GracefulShutdown::new());
     let active_data_conns = Arc::new(AtomicUsize::new(0));
-
-    let health_supervisor = Arc::new(HealthCheckerSupervisor::new(
-        tracker.clone(),
-        root_cancel.clone(),
-    ));
-    {
-        let state = handler.state().load();
-        health_supervisor.start_initial(state.pools());
-    }
-    spawn_rate_limit_gc(
-        Arc::clone(handler.state()),
-        &tracker,
-        &root_cancel,
-        DEFAULT_RATE_LIMIT_GC_INTERVAL,
-    );
+    let health_supervisor = init_health_and_gc(&handler, &tracker, &root_cancel);
 
     let max_connections = cfg.server.max_connections;
     let accept_task = spawn_http_accept_loop(
@@ -240,7 +250,7 @@ fn start_admin_and_reloader(
     tls_config: Option<ReloadableTlsConfig>,
     health_supervisor: Option<Arc<HealthCheckerSupervisor>>,
     prometheus: metrics_exporter_prometheus::PrometheusHandle,
-    token: Option<Arc<str>>,
+    token: Option<Secret<Arc<str>>>,
     tracker: &TaskTracker,
     root_cancel: &CancellationToken,
 ) -> Result<(SocketAddr, AdminState, Arc<ConfigReloader>), StartupError> {
@@ -259,6 +269,7 @@ fn start_admin_and_reloader(
         reloader: Arc::clone(&reloader),
         prometheus,
         token,
+        auth_log_gate: Arc::new(RateLimitedLogGate::new()),
         is_loopback: cfg.admin.listen.ip().is_loopback(),
         started: Arc::new(AtomicBool::new(false)),
         draining: Arc::new(AtomicBool::new(false)),

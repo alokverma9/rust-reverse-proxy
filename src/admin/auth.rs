@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use subtle::ConstantTimeEq;
 
 use crate::admin::AdminError;
+use crate::config::Secret;
 use crate::config::model::AdminConfig;
 
 /// Minimum required length (in bytes) for an admin bearer token.
@@ -20,7 +21,7 @@ pub const MIN_ADMIN_TOKEN_LEN: usize = 32;
 ///
 /// Returns [`AdminError`] if a non-loopback bind lacks a token, a configured
 /// token source cannot be read, or the token is shorter than 32 characters.
-pub fn load_admin_token(cfg: &AdminConfig) -> Result<Option<String>, AdminError> {
+pub fn load_admin_token(cfg: &AdminConfig) -> Result<Option<Secret<String>>, AdminError> {
     let token = if let Some(env_name) = &cfg.auth_token_env {
         let val = std::env::var(env_name).map_err(|_| AdminError::MissingTokenEnv {
             env_name: env_name.clone(),
@@ -48,7 +49,7 @@ pub fn load_admin_token(cfg: &AdminConfig) -> Result<Option<String>, AdminError>
         return Err(AdminError::NonLoopbackRequiresToken { addr: cfg.listen });
     }
 
-    Ok(token)
+    Ok(token.map(Secret::new))
 }
 
 /// Verify an `Authorization: Bearer <token>` header in constant time.
