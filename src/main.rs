@@ -135,7 +135,7 @@ fn cmd_run(
         }
     };
 
-    runtime.block_on(async move {
+    let (exit_code, immediate_exit) = runtime.block_on(async move {
         let cancel = tokio_util::sync::CancellationToken::new();
         let running = match ferrogate::server::run::start_proxy_with_path(
             &loaded.config,
@@ -145,35 +145,58 @@ fn cmd_run(
             Ok(running) => running,
             Err(err) => {
                 tracing::error!(error = %err, "failed to start proxy server");
-                return ExitCode::from(EXIT_RUNTIME_ERROR);
+                return (ExitCode::from(EXIT_RUNTIME_ERROR), false);
             }
         };
 
-        wait_for_shutdown_and_reload(running.tls_config.as_ref()).await;
-        tracing::info!(event = "shutdown_initiated", "shutdown signal received");
-        running
-            .admin_state
-            .draining
-            .store(true, std::sync::atomic::Ordering::Release);
-        cancel.cancel();
-        let _ = running.accept_task.await;
-        if let Some(tls_task) = running.tls_accept_task {
-            let _ = tls_task.await;
-        }
-        running.tracker.close();
-        running.tracker.wait().await;
-        ExitCode::from(EXIT_OK)
-    })
+        let signal = wait_for_shutdown_and_reload(running.tls_config.as_ref()).await;
+        tracing::info!(
+            event = "shutdown_initiated",
+            signal,
+            "shutdown signal received"
+        );
+        let drain_timeout = running.admin_state.config.load().server.drain_timeout;
+        let outcome = running
+            .shutdown_gracefully(signal, drain_timeout, wait_for_second_termination_signal())
+            .await;
+
+        let code = if outcome.immediate_exit {
+            ExitCode::from(EXIT_RUNTIME_ERROR)
+        } else {
+            ExitCode::from(EXIT_OK)
+        };
+        (code, outcome.immediate_exit)
+    });
+
+    if immediate_exit {
+        runtime.shutdown_background();
+    }
+    exit_code
 }
 
-async fn wait_for_shutdown_and_reload(tls_config: Option<&ferrogate::tls::ReloadableTlsConfig>) {
+async fn wait_for_shutdown_and_reload(
+    tls_config: Option<&ferrogate::tls::ReloadableTlsConfig>,
+) -> &'static str {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        let mut sigterm = signal(SignalKind::terminate()).ok();
         let mut sighup = signal(SignalKind::hangup()).ok();
         loop {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => break,
+                _ = async {
+                    match sigint.as_mut() {
+                        Some(sig) => sig.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => return "SIGINT",
+                _ = async {
+                    match sigterm.as_mut() {
+                        Some(sig) => sig.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => return "SIGTERM",
                 _ = async {
                     match sighup.as_mut() {
                         Some(sig) => sig.recv().await,
@@ -184,7 +207,7 @@ async fn wait_for_shutdown_and_reload(tls_config: Option<&ferrogate::tls::Reload
                         && tls.config().reload_on_sighup
                     {
                         match tls.reload() {
-                            Ok(()) => tracing::info!("TLS certificates reloaded on SIGHUP"),
+                            Ok(()) => tracing::info!(event = "cert_reloaded", "TLS certificate reloaded"),
                             Err(err) => tracing::error!(
                                 error = %err,
                                 "failed to reload TLS certificates on SIGHUP; keeping previous certificates"
@@ -199,5 +222,34 @@ async fn wait_for_shutdown_and_reload(tls_config: Option<&ferrogate::tls::Reload
     {
         let _ = tls_config;
         let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
+    }
+}
+
+async fn wait_for_second_termination_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = async {
+                match sigint.as_mut() {
+                    Some(sig) => sig.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => "SIGINT",
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(sig) => sig.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => "SIGTERM",
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
     }
 }

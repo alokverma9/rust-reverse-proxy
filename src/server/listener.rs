@@ -3,8 +3,10 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use hyper_util::server::graceful::{GracefulShutdown, Watcher};
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
@@ -107,10 +109,31 @@ pub async fn run_accept_loop<H, Fut>(
 struct ActiveConnectionGuard {
     kind: ListenerKind,
     _permit: OwnedSemaphorePermit,
+    active_conns: Option<Arc<AtomicUsize>>,
+}
+
+impl ActiveConnectionGuard {
+    fn new(
+        kind: ListenerKind,
+        permit: OwnedSemaphorePermit,
+        active_conns: Option<Arc<AtomicUsize>>,
+    ) -> Self {
+        if let Some(ref counter) = active_conns {
+            counter.fetch_add(1, Ordering::AcqRel);
+        }
+        Self {
+            kind,
+            _permit: permit,
+            active_conns,
+        }
+    }
 }
 
 impl Drop for ActiveConnectionGuard {
     fn drop(&mut self) {
+        if let Some(ref counter) = self.active_conns {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
         record_connection_closed(self.kind);
     }
 }
@@ -130,15 +153,7 @@ pub async fn run_accept_loop_with_kind<H, Fut>(
     let semaphore = Arc::new(Semaphore::new(max_connections.max(1) as usize));
     let handler = Arc::new(handler);
 
-    if let Ok(local_addr) = listener.local_addr() {
-        info!(
-            event = "listener_bound",
-            listener = kind.as_str(),
-            addr = %local_addr,
-            max_connections,
-            "listening"
-        );
-    }
+    log_listener_bound(&listener, kind, max_connections);
 
     loop {
         let Some(permit) = acquire_permit(&semaphore, kind, &cancel).await else {
@@ -158,28 +173,101 @@ pub async fn run_accept_loop_with_kind<H, Fut>(
                 }
                 record_connection_accepted(kind);
                 let handler = Arc::clone(&handler);
+                let guard = ActiveConnectionGuard::new(kind, permit, None);
                 tracker.spawn(async move {
-                    let _guard = ActiveConnectionGuard {
-                        kind,
-                        _permit: permit,
-                    };
+                    let _guard = guard;
                     handler(stream, peer_addr).await;
                 });
             }
             Err(err) => {
                 drop(permit);
-                if is_transient_accept_error(&err) {
-                    warn!(error = %err, "transient accept error; backing off briefly");
-                    tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => break,
-                        () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
-                    }
-                } else {
-                    error!(error = %err, "accept error");
+                if handle_accept_error(&err, &cancel).await {
+                    break;
                 }
             }
         }
+    }
+}
+
+/// Run an accept loop tracked by [`GracefulShutdown`] and `active_conns` until `cancel` fires.
+#[allow(clippy::too_many_arguments)] // reason: accept loop requires listener, limits, tracker, cancel, graceful shutdown, counter, and handler
+pub(crate) async fn run_accept_loop_managed<H, Fut>(
+    listener: TcpListener,
+    kind: ListenerKind,
+    max_connections: u32,
+    tracker: TaskTracker,
+    cancel: CancellationToken,
+    graceful: Arc<GracefulShutdown>,
+    active_conns: Arc<AtomicUsize>,
+    handler: H,
+) where
+    H: Fn(TcpStream, SocketAddr, Watcher) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let semaphore = Arc::new(Semaphore::new(max_connections.max(1) as usize));
+    let handler = Arc::new(handler);
+
+    log_listener_bound(&listener, kind, max_connections);
+
+    loop {
+        let Some(permit) = acquire_permit(&semaphore, kind, &cancel).await else {
+            break;
+        };
+
+        let accepted = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            res = listener.accept() => res,
+        };
+
+        match accepted {
+            Ok((stream, peer_addr)) => {
+                if let Err(err) = stream.set_nodelay(true) {
+                    debug!(peer = %peer_addr, error = %err, "failed to set TCP_NODELAY on accepted stream");
+                }
+                record_connection_accepted(kind);
+                let handler = Arc::clone(&handler);
+                let watcher = graceful.watcher();
+                let guard =
+                    ActiveConnectionGuard::new(kind, permit, Some(Arc::clone(&active_conns)));
+                tracker.spawn(async move {
+                    let _guard = guard;
+                    handler(stream, peer_addr, watcher).await;
+                });
+            }
+            Err(err) => {
+                drop(permit);
+                if handle_accept_error(&err, &cancel).await {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn log_listener_bound(listener: &TcpListener, kind: ListenerKind, max_connections: u32) {
+    if let Ok(local_addr) = listener.local_addr() {
+        info!(
+            event = "listener_bound",
+            listener = kind.as_str(),
+            addr = %local_addr,
+            max_connections,
+            "listening"
+        );
+    }
+}
+
+async fn handle_accept_error(err: &std::io::Error, cancel: &CancellationToken) -> bool {
+    if is_transient_accept_error(err) {
+        warn!(error = %err, "transient accept error; backing off briefly");
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => true,
+            () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => false,
+        }
+    } else {
+        error!(error = %err, "accept error");
+        false
     }
 }
 

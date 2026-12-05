@@ -1,11 +1,14 @@
 //! High-level proxy server startup and shutdown wiring.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use hyper_util::server::graceful::GracefulShutdown;
 use thiserror::Error;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -18,8 +21,11 @@ use crate::observability::metrics::{ListenerKind, init_metrics};
 use crate::policy::{DEFAULT_RATE_LIMIT_GC_INTERVAL, spawn_rate_limit_gc};
 use crate::proxy::client::ClientError;
 use crate::proxy::handler::ProxyHandler;
-use crate::server::http::{build_http_builder, serve_connection, serve_tls_connection};
-use crate::server::listener::{ServerError, bind_tcp_listener, run_accept_loop_with_kind};
+use crate::server::http::{
+    build_http_builder, serve_connection_watched, serve_tls_connection_watched,
+};
+use crate::server::listener::{ServerError, bind_tcp_listener, run_accept_loop_managed};
+use crate::server::shutdown::{ShutdownOutcome, drain_and_shutdown};
 use crate::tls::{ReloadableTlsConfig, TlsError};
 
 /// Errors returned while starting the proxy server.
@@ -62,6 +68,27 @@ pub struct RunningProxy {
     pub accept_task: JoinHandle<()>,
     /// HTTPS accept-loop task handle, if `[tls]` is configured.
     pub tls_accept_task: Option<JoinHandle<()>>,
+    pub(crate) root_cancel: CancellationToken,
+    pub(crate) accept_cancel: CancellationToken,
+    pub(crate) force_close_cancel: CancellationToken,
+    pub(crate) graceful: Arc<GracefulShutdown>,
+    pub(crate) active_data_conns: Arc<AtomicUsize>,
+}
+
+impl RunningProxy {
+    /// Drain in-flight connections gracefully up to `drain_timeout`, or exit
+    /// immediately if `second_signal` resolves during draining.
+    pub async fn shutdown_gracefully<F>(
+        self,
+        signal: &'static str,
+        drain_timeout: Duration,
+        second_signal: F,
+    ) -> ShutdownOutcome
+    where
+        F: Future<Output = &'static str>,
+    {
+        drain_and_shutdown(self, signal, drain_timeout, second_signal).await
+    }
 }
 
 /// Bind the configured listener(s) and spawn the data-plane and admin-plane servers.
@@ -126,15 +153,20 @@ pub fn start_proxy_with_path(
     let handler = Arc::new(ProxyHandler::from_config(cfg)?);
     let builder = Arc::new(build_http_builder(&cfg.server));
     let tracker = TaskTracker::new();
+    let root_cancel = cancel.clone();
+    let accept_cancel = root_cancel.child_token();
+    let force_close_cancel = root_cancel.child_token();
+    let graceful = Arc::new(GracefulShutdown::new());
+    let active_data_conns = Arc::new(AtomicUsize::new(0));
 
     {
         let state = handler.state().load();
-        spawn_health_checkers(state.pools(), &tracker, cancel);
+        spawn_health_checkers(state.pools(), &tracker, &root_cancel);
     }
     spawn_rate_limit_gc(
         Arc::clone(handler.state()),
         &tracker,
-        cancel,
+        &root_cancel,
         DEFAULT_RATE_LIMIT_GC_INTERVAL,
     );
 
@@ -143,42 +175,35 @@ pub fn start_proxy_with_path(
         listener,
         max_connections,
         &tracker,
-        cancel,
+        &accept_cancel,
+        &force_close_cancel,
+        Arc::clone(&graceful),
+        Arc::clone(&active_data_conns),
         Arc::clone(&builder),
         Arc::clone(&handler),
     );
 
-    let (tls_listen_addr, tls_config, tls_accept_task) =
-        if let Some((reloadable, tls_listener, tls_addr, handshake_timeout)) = tls_setup {
-            let tls_task = spawn_tls_accept_loop(
-                tls_listener,
-                max_connections,
-                &tracker,
-                cancel,
-                builder,
-                Arc::clone(&handler),
-                reloadable.clone(),
-                handshake_timeout,
-            );
-            (Some(tls_addr), Some(reloadable), Some(tls_task))
-        } else {
-            (None, None, None)
-        };
+    let (tls_listen_addr, tls_config, tls_accept_task) = spawn_tls_if_configured(
+        tls_setup,
+        max_connections,
+        &tracker,
+        &accept_cancel,
+        &force_close_cancel,
+        &graceful,
+        &active_data_conns,
+        builder,
+        &handler,
+    );
 
-    let admin_state = AdminState {
-        shared_state: Arc::clone(handler.state()),
-        config: Arc::new(ArcSwap::from_pointee(cfg.clone())),
+    let admin_state = build_admin_state(
+        cfg,
+        &handler,
         config_path,
-        tls_config: tls_config.clone(),
+        tls_config.clone(),
         prometheus,
-        token: admin_token,
-        is_loopback: cfg.admin.listen.ip().is_loopback(),
-        started: Arc::new(AtomicBool::new(false)),
-        draining: Arc::new(AtomicBool::new(false)),
-        reload_in_progress: Arc::new(AtomicBool::new(false)),
-        generation: Arc::new(AtomicU64::new(1)),
-    };
-    let admin_addr = start_admin_server(&cfg.admin, admin_state.clone(), &tracker, cancel)?;
+        admin_token,
+    );
+    let admin_addr = start_admin_server(&cfg.admin, admin_state.clone(), &tracker, &root_cancel)?;
     admin_state.started.store(true, Ordering::Release);
 
     Ok(RunningProxy {
@@ -190,35 +215,112 @@ pub fn start_proxy_with_path(
         tracker,
         accept_task,
         tls_accept_task,
+        root_cancel,
+        accept_cancel,
+        force_close_cancel,
+        graceful,
+        active_data_conns,
     })
 }
 
+#[allow(clippy::too_many_arguments)] // reason: TLS setup helper wires listener, limits, and graceful shutdown tokens
+fn spawn_tls_if_configured(
+    tls_setup: Option<TlsSetup>,
+    max_connections: u32,
+    tracker: &TaskTracker,
+    accept_cancel: &CancellationToken,
+    force_close_cancel: &CancellationToken,
+    graceful: &Arc<GracefulShutdown>,
+    active_data_conns: &Arc<AtomicUsize>,
+    builder: Arc<hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor>>,
+    handler: &Arc<ProxyHandler>,
+) -> (
+    Option<SocketAddr>,
+    Option<ReloadableTlsConfig>,
+    Option<JoinHandle<()>>,
+) {
+    let Some((reloadable, tls_listener, tls_addr, handshake_timeout)) = tls_setup else {
+        return (None, None, None);
+    };
+    let tls_task = spawn_tls_accept_loop(
+        tls_listener,
+        max_connections,
+        tracker,
+        accept_cancel,
+        force_close_cancel,
+        Arc::clone(graceful),
+        Arc::clone(active_data_conns),
+        builder,
+        Arc::clone(handler),
+        reloadable.clone(),
+        handshake_timeout,
+    );
+    (Some(tls_addr), Some(reloadable), Some(tls_task))
+}
+
+fn build_admin_state(
+    cfg: &Config,
+    handler: &Arc<ProxyHandler>,
+    config_path: Option<PathBuf>,
+    tls_config: Option<ReloadableTlsConfig>,
+    prometheus: metrics_exporter_prometheus::PrometheusHandle,
+    token: Option<Arc<str>>,
+) -> AdminState {
+    AdminState {
+        shared_state: Arc::clone(handler.state()),
+        config: Arc::new(ArcSwap::from_pointee(cfg.clone())),
+        config_path,
+        tls_config,
+        prometheus,
+        token,
+        is_loopback: cfg.admin.listen.ip().is_loopback(),
+        started: Arc::new(AtomicBool::new(false)),
+        draining: Arc::new(AtomicBool::new(false)),
+        reload_in_progress: Arc::new(AtomicBool::new(false)),
+        generation: Arc::new(AtomicU64::new(1)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // reason: accept loop wiring requires listener, limits, graceful tracker, and shared handler
 fn spawn_http_accept_loop(
     listener: tokio::net::TcpListener,
     max_connections: u32,
     tracker: &TaskTracker,
-    cancel: &CancellationToken,
+    accept_cancel: &CancellationToken,
+    force_close: &CancellationToken,
+    graceful: Arc<GracefulShutdown>,
+    active_conns: Arc<AtomicUsize>,
     builder: Arc<hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor>>,
     handler: Arc<ProxyHandler>,
 ) -> JoinHandle<()> {
     let loop_tracker = tracker.clone();
-    let loop_cancel = cancel.clone();
+    let loop_cancel = accept_cancel.clone();
+    let loop_force_close = force_close.clone();
     tokio::spawn(async move {
-        run_accept_loop_with_kind(
+        run_accept_loop_managed(
             listener,
             ListenerKind::Http,
             max_connections,
             loop_tracker,
-            loop_cancel.clone(),
-            move |stream, peer| {
+            loop_cancel,
+            graceful,
+            active_conns,
+            move |stream, peer, watcher| {
                 let builder = Arc::clone(&builder);
                 let handler = Arc::clone(&handler);
-                let cancel = loop_cancel.clone();
+                let force_close = loop_force_close.clone();
                 async move {
-                    serve_connection(&builder, stream, peer, cancel, move |req, peer_addr| {
-                        let handler = Arc::clone(&handler);
-                        async move { handler.handle(req, peer_addr).await }
-                    })
+                    serve_connection_watched(
+                        &builder,
+                        stream,
+                        peer,
+                        watcher,
+                        force_close,
+                        move |req, peer_addr| {
+                            let handler = Arc::clone(&handler);
+                            async move { handler.handle(req, peer_addr).await }
+                        },
+                    )
                     .await;
                 }
             },
@@ -227,39 +329,46 @@ fn spawn_http_accept_loop(
     })
 }
 
-#[allow(clippy::too_many_arguments)] // reason: accept loop wiring requires listener, limits, TLS handle, and shared server state
+#[allow(clippy::too_many_arguments)] // reason: accept loop wiring requires listener, limits, TLS handle, graceful tracker, and shared server state
 fn spawn_tls_accept_loop(
     listener: tokio::net::TcpListener,
     max_connections: u32,
     tracker: &TaskTracker,
-    cancel: &CancellationToken,
+    accept_cancel: &CancellationToken,
+    force_close: &CancellationToken,
+    graceful: Arc<GracefulShutdown>,
+    active_conns: Arc<AtomicUsize>,
     builder: Arc<hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor>>,
     handler: Arc<ProxyHandler>,
     tls_handle: ReloadableTlsConfig,
     handshake_timeout: std::time::Duration,
 ) -> JoinHandle<()> {
     let tls_tracker = tracker.clone();
-    let tls_cancel = cancel.clone();
+    let tls_cancel = accept_cancel.clone();
+    let tls_force_close = force_close.clone();
     tokio::spawn(async move {
-        run_accept_loop_with_kind(
+        run_accept_loop_managed(
             listener,
             ListenerKind::Https,
             max_connections,
             tls_tracker,
-            tls_cancel.clone(),
-            move |stream, peer| {
+            tls_cancel,
+            graceful,
+            active_conns,
+            move |stream, peer, watcher| {
                 let builder = Arc::clone(&builder);
                 let handler = Arc::clone(&handler);
                 let acceptor = tls_handle.acceptor();
-                let cancel = tls_cancel.clone();
+                let force_close = tls_force_close.clone();
                 async move {
-                    serve_tls_connection(
+                    serve_tls_connection_watched(
                         &builder,
                         acceptor,
                         handshake_timeout,
                         stream,
                         peer,
-                        cancel,
+                        watcher,
+                        force_close,
                         move |req, peer_addr| {
                             let handler = Arc::clone(&handler);
                             async move { handler.handle_with_proto(req, peer_addr, "https").await }

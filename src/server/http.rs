@@ -12,6 +12,7 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
+use hyper_util::server::graceful::Watcher;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
@@ -85,45 +86,82 @@ pub async fn serve_connection<S, F, Fut, B>(
     }
 }
 
-/// Perform a TLS handshake within `handshake_timeout` and serve HTTP/1.1 or
-/// ALPN-negotiated HTTP/2 requests on the resulting stream.
-#[allow(clippy::too_many_arguments)] // reason: connection parameters mirror serve_connection plus TLS acceptor and timeout
-pub async fn serve_tls_connection<F, Fut, B>(
+/// Serve HTTP/1.1 or HTTP/2 requests on a single accepted stream watched by
+/// [`hyper_util::server::graceful::Watcher`], aborting if `force_close` fires.
+pub async fn serve_connection_watched<S, F, Fut, B>(
     builder: &auto::Builder<TokioExecutor>,
-    acceptor: TlsAcceptor,
-    handshake_timeout: Duration,
-    stream: TcpStream,
+    stream: S,
     peer_addr: SocketAddr,
-    cancel: CancellationToken,
+    watcher: Watcher,
+    force_close: CancellationToken,
     handler: F,
 ) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: Fn(Request<Incoming>, SocketAddr) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Response<B>> + Send + 'static,
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let tls_stream = match tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await {
-        Ok(Ok(tls_stream)) => tls_stream,
-        Ok(Err(err)) => {
-            record_tls_handshake(false, TlsVersionLabel::Unknown);
-            debug!(
-                event = "tls_handshake_failed",
-                peer = %peer_addr,
-                error = %err,
-                reason = "handshake_error",
-                "TLS handshake failed"
-            );
-            return;
+    let io = TokioIo::new(stream);
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let handler = handler.clone();
+        async move { Ok::<_, Infallible>(handler(req, peer_addr).await) }
+    });
+
+    let conn = builder.serve_connection(io, svc);
+    let conn_fut = watcher.watch(conn);
+    tokio::pin!(conn_fut);
+
+    tokio::select! {
+        biased;
+        () = force_close.cancelled() => {
+            debug!(peer = %peer_addr, "HTTP connection force-closed at shutdown deadline");
         }
-        Err(_) => {
-            record_tls_handshake(false, TlsVersionLabel::Unknown);
-            warn!(
-                event = "tls_handshake_failed",
-                peer = %peer_addr,
-                reason = "handshake_timeout",
-                "TLS handshake failed"
-            );
-            return;
+        res = conn_fut.as_mut() => {
+            if let Err(err) = res {
+                debug!(peer = %peer_addr, error = %err, "HTTP connection ended with error");
+            }
+        }
+    }
+}
+
+async fn accept_tls_stream(
+    acceptor: TlsAcceptor,
+    handshake_timeout: Duration,
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    force_close: &CancellationToken,
+) -> Option<tokio_rustls::server::TlsStream<TcpStream>> {
+    let handshake = tokio::time::timeout(handshake_timeout, acceptor.accept(stream));
+    let tls_stream = tokio::select! {
+        biased;
+        () = force_close.cancelled() => {
+            debug!(peer = %peer_addr, "TLS handshake cancelled at shutdown deadline");
+            return None;
+        }
+        res = handshake => match res {
+            Ok(Ok(tls_stream)) => tls_stream,
+            Ok(Err(err)) => {
+                record_tls_handshake(false, TlsVersionLabel::Unknown);
+                debug!(
+                    event = "tls_handshake_failed",
+                    peer = %peer_addr,
+                    error = %err,
+                    reason = "handshake_error",
+                    "TLS handshake failed"
+                );
+                return None;
+            }
+            Err(_) => {
+                record_tls_handshake(false, TlsVersionLabel::Unknown);
+                warn!(
+                    event = "tls_handshake_failed",
+                    peer = %peer_addr,
+                    reason = "handshake_timeout",
+                    "TLS handshake failed"
+                );
+                return None;
+            }
         }
     };
 
@@ -146,7 +184,68 @@ pub async fn serve_tls_connection<F, Fut, B>(
         "TLS handshake completed"
     );
 
+    Some(tls_stream)
+}
+
+/// Perform a TLS handshake within `handshake_timeout` and serve HTTP/1.1 or
+/// ALPN-negotiated HTTP/2 requests on the resulting stream.
+#[allow(clippy::too_many_arguments)] // reason: connection parameters mirror serve_connection plus TLS acceptor and timeout
+pub async fn serve_tls_connection<F, Fut, B>(
+    builder: &auto::Builder<TokioExecutor>,
+    acceptor: TlsAcceptor,
+    handshake_timeout: Duration,
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    cancel: CancellationToken,
+    handler: F,
+) where
+    F: Fn(Request<Incoming>, SocketAddr) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Response<B>> + Send + 'static,
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let Some(tls_stream) =
+        accept_tls_stream(acceptor, handshake_timeout, stream, peer_addr, &cancel).await
+    else {
+        return;
+    };
+
     serve_connection(builder, tls_stream, peer_addr, cancel, handler).await;
+}
+
+/// Perform a TLS handshake and serve HTTP/1.1 or HTTP/2 requests watched by
+/// [`hyper_util::server::graceful::Watcher`], aborting if `force_close` fires.
+#[allow(clippy::too_many_arguments)] // reason: connection parameters mirror serve_tls_connection plus graceful watcher
+pub async fn serve_tls_connection_watched<F, Fut, B>(
+    builder: &auto::Builder<TokioExecutor>,
+    acceptor: TlsAcceptor,
+    handshake_timeout: Duration,
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    watcher: Watcher,
+    force_close: CancellationToken,
+    handler: F,
+) where
+    F: Fn(Request<Incoming>, SocketAddr) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Response<B>> + Send + 'static,
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let Some(tls_stream) =
+        accept_tls_stream(acceptor, handshake_timeout, stream, peer_addr, &force_close).await
+    else {
+        return;
+    };
+
+    serve_connection_watched(
+        builder,
+        tls_stream,
+        peer_addr,
+        watcher,
+        force_close,
+        handler,
+    )
+    .await;
 }
 
 #[cfg(test)]

@@ -29,6 +29,7 @@ hyper-util = { version = "0.1.21", features = [
   "http1",
   "http2",
   "server-auto",
+  "server-graceful",
   "service",
   "tokio",
 ] }
