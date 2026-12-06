@@ -1,5 +1,6 @@
 //! Hop-by-hop header stripping, `Host` policy, and `X-Forwarded-*` rewriting.
 
+use std::io::Write;
 use std::net::IpAddr;
 
 use http::{HeaderMap, HeaderName, HeaderValue, header};
@@ -72,12 +73,15 @@ pub fn rewrite_request_headers(
     request_id: &RequestId,
     policy: RequestHeaderPolicy<'_>,
 ) {
-    let original_host = policy.original_host.map(str::to_owned).or_else(|| {
+    let owned_host: Option<String> = if policy.original_host.is_none() {
         headers
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
-    });
+    } else {
+        None
+    };
+    let original_host: Option<&str> = policy.original_host.or(owned_host.as_deref());
 
     strip_hop_by_hop(headers);
 
@@ -86,7 +90,7 @@ pub fn rewrite_request_headers(
     {
         headers.insert(header::HOST, authority);
     } else if !headers.contains_key(header::HOST) {
-        let fallback_host = original_host.as_deref().unwrap_or(policy.backend_authority);
+        let fallback_host = original_host.unwrap_or(policy.backend_authority);
         if let Ok(authority) = HeaderValue::from_str(fallback_host) {
             headers.insert(header::HOST, authority);
         }
@@ -94,12 +98,17 @@ pub fn rewrite_request_headers(
 
     append_forwarded_for(headers, policy.peer_ip);
 
-    if let Ok(proto) = HeaderValue::from_str(policy.proto) {
+    let proto_val = match policy.proto {
+        "http" => Some(HeaderValue::from_static("http")),
+        "https" => Some(HeaderValue::from_static("https")),
+        other => HeaderValue::from_str(other).ok(),
+    };
+    if let Some(proto) = proto_val {
         headers.insert(X_FORWARDED_PROTO, proto);
     }
 
     if let Some(host) = original_host
-        && let Ok(host_val) = HeaderValue::from_str(&host)
+        && let Ok(host_val) = HeaderValue::from_str(host)
     {
         headers.insert(X_FORWARDED_HOST, host_val);
     }
@@ -122,36 +131,62 @@ pub fn rewrite_response_headers(headers: &mut HeaderMap, request_id: &RequestId,
 }
 
 fn append_forwarded_for(headers: &mut HeaderMap, peer_ip: IpAddr) {
-    let mut parts: Vec<String> = Vec::new();
+    if !headers.contains_key(&X_FORWARDED_FOR) {
+        let mut buf = [0u8; 64];
+        let mut cursor = std::io::Cursor::new(&mut buf[..]);
+        if write!(cursor, "{peer_ip}").is_ok() {
+            let len = usize::try_from(cursor.position()).unwrap_or(0);
+            if let Ok(value) = HeaderValue::from_bytes(&buf[..len]) {
+                headers.insert(X_FORWARDED_FOR, value);
+                return;
+            }
+        }
+    }
+
+    let mut joined = String::new();
     for value in headers.get_all(&X_FORWARDED_FOR) {
         if let Ok(text) = value.to_str() {
             for item in text.split(',') {
                 let trimmed = item.trim();
                 if !trimmed.is_empty() {
-                    parts.push(trimmed.to_owned());
+                    if !joined.is_empty() {
+                        joined.push_str(", ");
+                    }
+                    joined.push_str(trimmed);
                 }
             }
         }
     }
-    parts.push(peer_ip.to_string());
-    let joined = parts.join(", ");
+    if !joined.is_empty() {
+        joined.push_str(", ");
+    }
+    let _ = std::fmt::Write::write_fmt(&mut joined, format_args!("{peer_ip}"));
     if let Ok(value) = HeaderValue::from_str(&joined) {
         headers.insert(X_FORWARDED_FOR, value);
     }
 }
 
 fn append_via(headers: &mut HeaderMap) {
-    let mut parts: Vec<String> = Vec::new();
+    if !headers.contains_key(header::VIA) {
+        headers.insert(header::VIA, HeaderValue::from_static(VIA_TOKEN));
+        return;
+    }
+    let mut joined = String::new();
     for value in headers.get_all(header::VIA) {
         if let Ok(text) = value.to_str() {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
-                parts.push(trimmed.to_owned());
+                if !joined.is_empty() {
+                    joined.push_str(", ");
+                }
+                joined.push_str(trimmed);
             }
         }
     }
-    parts.push(VIA_TOKEN.to_owned());
-    let joined = parts.join(", ");
+    if !joined.is_empty() {
+        joined.push_str(", ");
+    }
+    joined.push_str(VIA_TOKEN);
     if let Ok(value) = HeaderValue::from_str(&joined) {
         headers.insert(header::VIA, value);
     }
