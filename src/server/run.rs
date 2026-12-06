@@ -18,7 +18,7 @@ use crate::admin::{AdminError, AdminState, load_admin_token, start_admin_server}
 use crate::config::{Config, Secret};
 use crate::health::HealthCheckerSupervisor;
 use crate::observability::logging::RateLimitedLogGate;
-use crate::observability::metrics::{ListenerKind, init_metrics};
+use crate::observability::metrics::{ListenerKind, init_metrics, spawn_metrics_upkeep};
 use crate::policy::{DEFAULT_RATE_LIMIT_GC_INTERVAL, spawn_rate_limit_gc};
 use crate::proxy::client::ClientError;
 use crate::proxy::handler::ProxyHandler;
@@ -211,6 +211,8 @@ pub fn start_proxy_with_path(
         builder,
         &handler,
     );
+
+    spawn_metrics_upkeep(prometheus.clone(), &tracker, &root_cancel);
 
     let (admin_addr, admin_state, reloader) = start_admin_and_reloader(
         cfg,

@@ -1,9 +1,12 @@
 //! Typed Prometheus metrics helpers with bounded label cardinality.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use metrics::{counter, gauge, histogram};
+use metrics::{SharedString, counter, gauge, histogram};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::proxy::outcome::Outcome;
 use crate::resilience::BreakerState;
@@ -117,6 +120,32 @@ pub fn init_metrics() -> PrometheusHandle {
         .clone()
 }
 
+/// Default interval for draining buffered histogram samples into Prometheus buckets.
+pub const METRICS_UPKEEP_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Spawn a tracked background task that periodically runs [`PrometheusHandle::run_upkeep`]
+/// so buffered histogram samples are drained even when `/metrics` is not scraped.
+pub fn spawn_metrics_upkeep(
+    handle: PrometheusHandle,
+    tracker: &TaskTracker,
+    cancel: &CancellationToken,
+) {
+    let cancel = cancel.clone();
+    tracker.spawn(async move {
+        let mut interval = tokio::time::interval(METRICS_UPKEEP_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    handle.run_upkeep();
+                }
+            }
+        }
+    });
+}
+
 /// Record static build metadata on `ferrogate_build_info`.
 pub fn record_build_info() {
     let version = env!("CARGO_PKG_VERSION");
@@ -161,29 +190,34 @@ pub const fn status_class_label(status: u16) -> &'static str {
 }
 
 /// Record a completed HTTP request count and end-to-end duration.
-pub fn record_http_request(route: &str, method: &http::Method, status: u16, duration_secs: f64) {
-    let route_owned = route.to_owned();
+pub fn record_http_request(
+    route: &Arc<str>,
+    method: &http::Method,
+    status: u16,
+    duration_secs: f64,
+) {
+    let route_shared = SharedString::from(Arc::clone(route));
     let method_str = method_label(method);
     let status_class = status_class_label(status);
     counter!(
         "ferrogate_http_requests_total",
-        "route" => route_owned.clone(),
+        "route" => route_shared.clone(),
         "method" => method_str,
         "status_class" => status_class
     )
     .increment(1);
     histogram!(
         "ferrogate_http_request_duration_seconds",
-        "route" => route_owned
+        "route" => route_shared
     )
     .record(duration_secs);
 }
 
 /// Record the terminal outcome classification for a request.
-pub fn record_http_outcome(route: &str, outcome: Outcome) {
+pub fn record_http_outcome(route: &Arc<str>, outcome: Outcome) {
     counter!(
         "ferrogate_http_request_outcomes_total",
-        "route" => route.to_owned(),
+        "route" => SharedString::from(Arc::clone(route)),
         "outcome" => outcome.as_str()
     )
     .increment(1);
@@ -191,58 +225,62 @@ pub fn record_http_outcome(route: &str, outcome: Outcome) {
 
 /// Record inbound and outbound bytes proxied for a route.
 #[allow(clippy::cast_precision_loss)] // reason: byte counters fit comfortably in u64; metrics crate takes u64
-pub fn record_http_bytes(route: &str, bytes_in: u64, bytes_out: u64) {
-    let route_owned = route.to_owned();
+pub fn record_http_bytes(route: &Arc<str>, bytes_in: u64, bytes_out: u64) {
     if bytes_in > 0 {
         counter!(
             "ferrogate_http_request_bytes_total",
-            "route" => route_owned.clone()
+            "route" => SharedString::from(Arc::clone(route))
         )
         .increment(bytes_in);
     }
     if bytes_out > 0 {
         counter!(
             "ferrogate_http_response_bytes_total",
-            "route" => route_owned
+            "route" => SharedString::from(Arc::clone(route))
         )
         .increment(bytes_out);
     }
 }
 
 /// Record an upstream request attempt and its time-to-response-headers latency.
-pub fn record_upstream_request(upstream: &str, backend: &str, success: bool, duration_secs: f64) {
+pub fn record_upstream_request(
+    upstream: &Arc<str>,
+    backend: &Arc<str>,
+    success: bool,
+    duration_secs: f64,
+) {
     let result = if success { "success" } else { "failure" };
-    let upstream_owned = upstream.to_owned();
+    let upstream_shared = SharedString::from(Arc::clone(upstream));
     counter!(
         "ferrogate_upstream_requests_total",
-        "upstream" => upstream_owned.clone(),
-        "backend" => backend.to_owned(),
+        "upstream" => upstream_shared.clone(),
+        "backend" => SharedString::from(Arc::clone(backend)),
         "result" => result
     )
     .increment(1);
     histogram!(
         "ferrogate_upstream_request_duration_seconds",
-        "upstream" => upstream_owned
+        "upstream" => upstream_shared
     )
     .record(duration_secs);
 }
 
 /// Record an upstream retry attempt.
-pub fn record_upstream_retry(upstream: &str) {
+pub fn record_upstream_retry(upstream: &Arc<str>) {
     counter!(
         "ferrogate_upstream_retries_total",
-        "upstream" => upstream.to_owned()
+        "upstream" => SharedString::from(Arc::clone(upstream))
     )
     .increment(1);
 }
 
 /// Update the current in-flight request gauge for a backend.
 #[allow(clippy::cast_precision_loss)] // reason: in-flight counts fit well within f64 mantissa
-pub fn set_backend_inflight(upstream: &str, backend: &str, count: usize) {
+pub fn set_backend_inflight(upstream: &Arc<str>, backend: &Arc<str>, count: usize) {
     gauge!(
         "ferrogate_backend_inflight",
-        "upstream" => upstream.to_owned(),
-        "backend" => backend.to_owned()
+        "upstream" => SharedString::from(Arc::clone(upstream)),
+        "backend" => SharedString::from(Arc::clone(backend))
     )
     .set(count as f64);
 }
