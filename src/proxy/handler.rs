@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -87,9 +87,14 @@ impl ProxyHandler {
         let request_id = RequestId::from_headers_or_generate(req.headers());
         let state = self.state.load_full();
         let method = req.method().clone();
-        let client_ip =
-            resolve_client_ip(peer_addr.ip(), req.headers(), &state.trusted_proxies).to_string();
-        let host = extract_request_host(&req).unwrap_or_else(|| "-".to_owned());
+        let (client_ip, host) = if state.access_log {
+            let ip = resolve_client_ip(peer_addr.ip(), req.headers(), &state.trusted_proxies)
+                .to_string();
+            let h = extract_request_host(&req).unwrap_or_else(|| "-".to_owned());
+            (sanitize_log_field(&ip), sanitize_log_field(&h))
+        } else {
+            (String::new(), String::new())
+        };
         let bytes_in = req
             .headers()
             .get(header::CONTENT_LENGTH)
@@ -123,13 +128,18 @@ impl ProxyHandler {
         };
 
         let status = obs.resp.status().as_u16();
+        let path = if state.access_log {
+            sanitize_log_field(&obs.path)
+        } else {
+            String::new()
+        };
         let observer = AccessLogObserver {
             enabled: state.access_log,
             request_id,
-            client_ip: sanitize_log_field(&client_ip),
+            client_ip,
             method,
-            host: sanitize_log_field(&host),
-            path: sanitize_log_field(&obs.path),
+            host,
+            path,
             route: obs.route,
             upstream: obs.upstream,
             backend: obs.backend,
@@ -145,6 +155,11 @@ impl ProxyHandler {
 
         obs.resp.map(|body| ObservedBody::new(body, observer))
     }
+}
+
+fn none_label() -> Arc<str> {
+    static NONE: OnceLock<Arc<str>> = OnceLock::new();
+    Arc::clone(NONE.get_or_init(|| Arc::from("-")))
 }
 
 struct ObservedDispatch {
@@ -612,7 +627,9 @@ fn normalize_and_rewrite_path(
         })
     })?;
 
-    if let Err(err) = set_normalized_path(req.uri_mut(), &normalized_path) {
+    if normalized_path != req.uri().path()
+        && let Err(err) = set_normalized_path(req.uri_mut(), &normalized_path)
+    {
         return Err(Box::new(DispatchFailure {
             err: ProxyError::BadRequest(err.to_string()),
             route: Arc::clone(none_label),
@@ -676,29 +693,28 @@ fn prepare_route(
     state: &RuntimeState,
     auth_log_gate: &RateLimitedLogGate,
 ) -> DispatchResult<PreparedRoute> {
-    let raw_path = req.uri().path().to_owned();
-    let none_label: Arc<str> = Arc::from("-");
+    let none = none_label();
 
-    check_request_limits(req, &raw_path, state, &none_label)?;
+    check_request_limits(req, req.uri().path(), state, &none)?;
     let validated_host = validate_request_host(req).map_err(|reason| {
         Box::new(DispatchFailure {
             err: ProxyError::BadRequest(reason.to_owned()),
-            route: Arc::clone(&none_label),
-            upstream: Arc::clone(&none_label),
-            backend: Arc::clone(&none_label),
-            path: raw_path.clone(),
+            route: Arc::clone(&none),
+            upstream: Arc::clone(&none),
+            backend: Arc::clone(&none),
+            path: req.uri().path().to_owned(),
             retries: 0,
             retry_after_secs: None,
         })
     })?;
-    let normalized_path = normalize_and_rewrite_path(req, request_id, &none_label)?;
+    let normalized_path = normalize_and_rewrite_path(req, request_id, &none)?;
 
     let (route, pool) = resolve_route_and_pool(
         state,
         &validated_host.hostname,
         &normalized_path,
         request_id,
-        &none_label,
+        &none,
     )?;
     let route_name = Arc::clone(&route.name);
 
@@ -716,7 +732,7 @@ fn prepare_route(
             err: ProxyError::PayloadTooLarge,
             route: route_name,
             upstream: Arc::clone(&route.upstream),
-            backend: none_label,
+            backend: none,
             path: normalized_path,
             retries: 0,
             retry_after_secs: None,
