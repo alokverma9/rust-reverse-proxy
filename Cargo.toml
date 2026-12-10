@@ -56,9 +56,9 @@ tokio = { version = "1.54.1", features = [
 ] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
-toml = "0.9.8"
+toml = "1.2.3"
 tower = { version = "0.5.3", features = ["util"] }
-tower-http = { version = "0.6.8", features = ["limit", "set-header", "trace"] }
+tower-http = { version = "0.7.1", features = ["limit", "set-header", "trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json", "registry"] }
 uuid = { version = "1.29.3", features = ["v7"] }
